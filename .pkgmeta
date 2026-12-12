@@ -1,0 +1,11 @@
+package-as: Samlar
+
+manual-changelog:
+  filename: CHANGELOG.md
+  markup-type: markdown
+
+ignore:
+  - README.md
+  - .gitignore
+  - logo
+  - .github

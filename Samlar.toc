@@ -1,0 +1,12 @@
+## Interface: 16001
+## Title: Samlar
+## Notes: Farm & item tracker - counts, session timer, items per hour, AH and vendor values, gold per hour.
+## Author: Lanjelin
+## Version: 1.0.0
+## X-License: MIT
+## X-Curse-Project-ID: 1869181
+## SavedVariables: SamlarDB
+## OptionalDeps: Auctionator, TradeSkillMaster
+## IconTexture: Interface\Icons\INV_Misc_Herb_01
+
+Samlar.lua

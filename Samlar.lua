@@ -1,0 +1,1443 @@
+local ADDON = ...
+
+---------------------------------------------------------------------------
+-- State / defaults
+---------------------------------------------------------------------------
+local db, S               -- saved variables, settings sub-table
+local last = {}           -- last seen counts (memory only)
+local rows = {}
+local running = false
+local tickAcc = 0
+
+local ROW_H, HEADER_H, COLH, FOOT_H, PAD = 20, 24, 12, 30, 8
+local COMPACT_H = 28
+local MAX_ITEMS = 100
+
+local COLS = {
+    { "have",   38, "Have"   },   -- widens automatically when a goal is shown
+    { "gain",   38, "Farmed" },
+    { "rate",   40, "/hr"    },
+    { "ah",     66, "AH"     },
+    { "vendor", 66, "Vendor" },
+}
+local WIDTH = { simple = 250, advanced = 400 }   -- default widths; resizable with the corner grip
+local ACTIVE = { simple = 3, advanced = 5 }
+local NEXT_VIEW = { simple = "advanced", advanced = "compact", compact = "simple" }
+
+local defaults = {
+    items = {},        -- ordered list of itemIDs
+    goals = {},        -- [itemID] = number
+    gained = {},       -- [itemID] = farmed this session
+    presets = {},      -- [name] = { items = {...}, goals = {...} }
+    ignored = {},      -- [itemID] = true: removed by user, skip in auto-track
+    widths = {},       -- [view] = user-chosen window width
+    elapsed = 0,       -- session seconds
+    shown = true,
+    point = { "CENTER", "UIParent", "CENTER", 300, 0 },
+    s = {
+        view = "simple",        -- simple | advanced | compact
+        style = "classic",      -- classic | flat | minimal
+        alpha = 0.75,
+        priceSource = "auto",   -- auto | auctionator | tsm | none
+        sort = "none",          -- none | name | vendor | ah | farmed
+        autoStart = true,
+        includeBank = false,
+        locked = false,
+        scale = 1.0,
+        showMinimap = true,
+        minimapAngle = 215,
+        autoTrack = false,      -- track newly looted items automatically
+        autoFilter = "trade",   -- trade | any
+        autoMinValue = 0,       -- copper; min per-item value (best of AH/vendor) to auto-track
+    },
+}
+
+local function MergeDefaults(dst, src)
+    for k, v in pairs(src) do
+        if type(v) == "table" then
+            if type(dst[k]) ~= "table" then dst[k] = {} end
+            MergeDefaults(dst[k], v)
+        elseif dst[k] == nil then
+            dst[k] = v
+        end
+    end
+end
+
+---------------------------------------------------------------------------
+-- Cross-version API shims (Retail + Classic flavours)
+---------------------------------------------------------------------------
+local CI = C_Item or {}
+
+local function ItemInstant(x)
+    if CI.GetItemInfoInstant then return CI.GetItemInfoInstant(x) end
+    return GetItemInfoInstant(x)
+end
+local function ItemCount(id, bank)
+    if CI.GetItemCount then return CI.GetItemCount(id, bank, false, bank, bank) or 0 end
+    return GetItemCount(id, bank) or 0
+end
+local function ItemName(id)
+    if CI.GetItemNameByID then return CI.GetItemNameByID(id) end
+    return (GetItemInfo(id))
+end
+local function ItemQuality(id)
+    if CI.GetItemQualityByID then return CI.GetItemQualityByID(id) end
+    return select(3, GetItemInfo(id))
+end
+local function ItemIcon(id)
+    if CI.GetItemIconByID then return CI.GetItemIconByID(id) end
+    return select(5, ItemInstant(id))
+end
+local function VendorPrice(id)
+    local f = CI.GetItemInfo or GetItemInfo
+    return select(11, f(id))
+end
+
+---------------------------------------------------------------------------
+-- Prices (Auctionator / TSM)
+---------------------------------------------------------------------------
+local function HasAuctionator()
+    return Auctionator and Auctionator.API and Auctionator.API.v1
+        and Auctionator.API.v1.GetAuctionPriceByItemID
+end
+local function HasTSM()
+    return TSM_API and TSM_API.GetCustomPriceValue
+end
+
+local function AHPrice(id)
+    local src = S.priceSource
+    if src == "none" then return nil end
+    if (src == "auto" or src == "auctionator") and HasAuctionator() then
+        local ok, p = pcall(Auctionator.API.v1.GetAuctionPriceByItemID, "Samlar", id)
+        if ok and p and p > 0 then return p end
+    end
+    if (src == "auto" or src == "tsm") and HasTSM() then
+        local ok, p = pcall(TSM_API.GetCustomPriceValue, "DBMarket", "i:" .. id)
+        if ok and p and p > 0 then return p end
+    end
+end
+
+local function ProviderText()
+    local t = {}
+    if HasAuctionator() then t[#t + 1] = "Auctionator" end
+    if HasTSM() then t[#t + 1] = "TSM" end
+    return #t > 0 and table.concat(t, ", ") or "none found"
+end
+
+---------------------------------------------------------------------------
+-- Formatting / helpers
+---------------------------------------------------------------------------
+local function Print(msg) print("|cff33ff99Samlar|r: " .. msg) end
+
+local function Short(n)
+    n = math.floor(n + 0.5)
+    if n >= 1000000 then return ("%.1fm"):format(n / 1000000) end
+    if n >= 10000 then return ("%.1fk"):format(n / 1000) end
+    return tostring(n)
+end
+
+local function Money(c)
+    if not c or c <= 0 then return "|cff888888-|r" end
+    c = math.floor(c)
+    local g, s, cc = math.floor(c / 10000), math.floor(c / 100) % 100, c % 100
+    if g >= 1000 then return Short(g) .. "|cffffd700g|r" end
+    if g > 0 then return ("%d|cffffd700g|r %d|cffc7c7cfs|r"):format(g, s) end
+    if s > 0 then return ("%d|cffc7c7cfs|r"):format(s) end
+    return ("%d|cffeda55fc|r"):format(cc)
+end
+
+local function Clock(sec)
+    sec = math.floor(sec)
+    return ("%d:%02d:%02d"):format(math.floor(sec / 3600), math.floor(sec / 60) % 60, sec % 60)
+end
+
+-- "1g 50s 20c" -> copper. A bare number is read as gold. Returns nil if invalid.
+local function ParseMoney(str)
+    str = (str or ""):lower():gsub("%s+", "")
+    if str == "" then return 0 end
+    if str:match("^%d+$") then return tonumber(str) * 10000 end
+    local mult = { g = 10000, s = 100, c = 1 }
+    local total, used = 0, 0
+    for n, u in str:gmatch("(%d+)([gsc])") do
+        total = total + tonumber(n) * mult[u]
+        used = used + #n + 1
+    end
+    if used ~= #str then return nil end
+    return total
+end
+
+local function PlainMoney(c)
+    local g, s, cc = math.floor(c / 10000), math.floor(c / 100) % 100, c % 100
+    local t = {}
+    if g > 0 then t[#t + 1] = g .. "g" end
+    if s > 0 then t[#t + 1] = s .. "s" end
+    if cc > 0 or #t == 0 then t[#t + 1] = cc .. "c" end
+    return table.concat(t, " ")
+end
+
+local function CountOf(id) return ItemCount(id, S.includeBank) end
+
+local function ColoredName(id)
+    local name = ItemName(id)
+    if not name then return "Item " .. id end
+    local q = ItemQuality(id)
+    local c = q and ITEM_QUALITY_COLORS and ITEM_QUALITY_COLORS[q]
+    if c and c.hex then return c.hex .. name .. "|r" end
+    if c and c.color then return c.color:WrapTextInColorCode(name) end
+    return name
+end
+
+local function IndexOf(id)
+    for i, v in ipairs(db.items) do if v == id then return i end end
+end
+
+local function ResolveItem(text)
+    if not text or text == "" then return end
+    local link = text:match("|Hitem:.-|h.-|h")
+    return (ItemInstant(link or tonumber(text) or text))
+end
+
+---------------------------------------------------------------------------
+-- Main window
+---------------------------------------------------------------------------
+local BT = BackdropTemplateMixin and "BackdropTemplate" or nil
+local frame = CreateFrame("Frame", "SamlarFrame", UIParent, BT)
+frame:SetSize(WIDTH.simple, 80)
+frame:SetClampedToScreen(true)
+frame:SetMovable(true)
+frame:EnableMouse(true)
+frame:RegisterForDrag("LeftButton")
+
+local function SavePosition()
+    local p, _, rp, x, y = frame:GetPoint()
+    db.point = { p, "UIParent", rp, x, y }
+end
+local function BeginMove() if not S.locked then frame:StartMoving() end end
+local function EndMove() frame:StopMovingOrSizing(); SavePosition() end
+frame:SetScript("OnDragStart", BeginMove)
+frame:SetScript("OnDragStop", EndMove)
+
+local title = frame:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+title:SetPoint("TOPLEFT", PAD, -7)
+title:SetText("Samlar")
+
+local timeText = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+
+-- timer is also a button: click = start/pause, shift-click = reset (works in compact mode too)
+local timerBtn = CreateFrame("Button", nil, frame)
+timerBtn:SetPoint("TOPLEFT", timeText, "TOPLEFT", -3, 3)
+timerBtn:SetPoint("BOTTOMRIGHT", timeText, "BOTTOMRIGHT", 3, -3)
+timerBtn:RegisterForDrag("LeftButton")
+timerBtn:SetScript("OnDragStart", BeginMove)
+timerBtn:SetScript("OnDragStop", EndMove)
+timerBtn:SetScript("OnClick", function()
+    if IsShiftKeyDown() then Samlar_ResetSession()
+    elseif running then Samlar_PauseTimer()
+    else Samlar_StartTimer() end
+end)
+timerBtn:SetScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_TOP")
+    GameTooltip:SetText(running and "Timer running" or "Timer paused")
+    GameTooltip:AddLine("Click: start / pause", 1, 1, 1)
+    GameTooltip:AddLine("Shift-click: reset session", 1, 1, 1)
+    GameTooltip:Show()
+end)
+timerBtn:SetScript("OnLeave", function() GameTooltip:Hide() end)
+
+local function IconButton(tex, tip, onclick)
+    local b = CreateFrame("Button", nil, frame)
+    b:SetSize(15, 15)
+    b:SetNormalTexture(tex)
+    b:SetHighlightTexture("Interface\\Buttons\\ButtonHilight-Square", "ADD")
+    b:SetScript("OnClick", onclick)
+    b:SetScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_TOP")
+        GameTooltip:SetText(type(tip) == "function" and tip() or tip)
+        GameTooltip:Show()
+    end)
+    b:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    return b
+end
+
+local close = CreateFrame("Button", nil, frame, "UIPanelCloseButton")
+close:SetPoint("TOPRIGHT", 2, 2)
+close:SetScale(0.7)
+close:SetScript("OnClick", function() db.shown = false; frame:Hide() end)
+
+local gearBtn, viewBtn, resetBtn, playBtn, trashBtn
+local function ApplyAll() end -- forward declaration, assigned below
+
+gearBtn = IconButton("Interface\\Buttons\\UI-OptionsButton", "Settings", function() Samlar_ToggleSettings() end)
+
+viewBtn = IconButton("Interface\\Buttons\\UI-PlusButton-Up", function()
+    return "Switch to " .. NEXT_VIEW[S.view] .. " view"
+end, function()
+    S.view = NEXT_VIEW[S.view]
+    ApplyAll()
+end)
+
+resetBtn = IconButton("Interface\\TimeManager\\ResetButton", "Reset timer and farmed counts", function()
+    Samlar_ResetSession()
+end)
+
+playBtn = IconButton("Interface\\TimeManager\\PlayButton", function()
+    return running and "Pause timer" or "Start timer"
+end, function()
+    if running then Samlar_PauseTimer() else Samlar_StartTimer() end
+end)
+
+trashBtn = IconButton("Interface\\Buttons\\UI-GroupLoot-Pass-Up", "Clear all tracked items", function()
+    if #db.items == 0 then return end
+    StaticPopup_Show("SAMLAR_CLEAR", #db.items)
+end)
+
+-- column header row
+local colHdr = CreateFrame("Frame", nil, frame)
+colHdr:SetHeight(COLH)
+colHdr:SetPoint("TOPLEFT", PAD, -HEADER_H)
+colHdr:SetPoint("TOPRIGHT", -PAD, -HEADER_H)
+colHdr.c = {}
+for _, col in ipairs(COLS) do
+    local fs = colHdr:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    fs:SetJustifyH("RIGHT")
+    fs:SetText(col[3])
+    colHdr.c[col[1]] = fs
+end
+
+-- drop slot
+local drop = CreateFrame("Button", nil, frame, BT)
+drop:SetHeight(ROW_H)
+drop:SetBackdrop({
+    edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border", edgeSize = 10,
+    insets = { left = 2, right = 2, top = 2, bottom = 2 },
+})
+drop:SetBackdropBorderColor(0.5, 0.5, 0.5, 0.5)
+drop.text = drop:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+drop.text:SetPoint("CENTER")
+drop.text:SetText("+ drop item to track")
+
+local function AddFromCursor()
+    local kind, id = GetCursorInfo()
+    if kind == "item" then
+        ClearCursor()
+        Samlar_Add(id)
+    end
+end
+drop:RegisterForDrag("LeftButton")
+drop:SetScript("OnReceiveDrag", AddFromCursor)
+drop:SetScript("OnClick", AddFromCursor)
+drop:SetScript("OnEnter", function(self) self:SetBackdropBorderColor(1, 0.82, 0, 1) end)
+drop:SetScript("OnLeave", function(self) self:SetBackdropBorderColor(0.5, 0.5, 0.5, 0.5) end)
+frame:SetScript("OnReceiveDrag", AddFromCursor)
+
+-- footer (advanced view)
+local foot1 = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+foot1:SetPoint("BOTTOMLEFT", PAD, PAD + 13)
+local foot2 = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+foot2:SetPoint("BOTTOMLEFT", PAD, PAD)
+
+-- resize grip (bottom-right corner): drag to change the width, double-click to reset.
+-- Height always follows the number of rows; extra width goes to the name column.
+local function MinWidth()
+    local sum = 0
+    for i = 1, ACTIVE[S.view] or 3 do sum = sum + COLS[i][2] end
+    return math.max(250, 2 * PAD + 14 + (ROW_H - 4) + 4 + 60 + sum)
+end
+
+local grip = CreateFrame("Button", nil, frame)
+grip:SetSize(14, 14)
+grip:SetPoint("BOTTOMRIGHT", -2, 2)
+grip:SetNormalTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Up")
+grip:SetPushedTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Down")
+grip:SetHighlightTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Highlight")
+grip:SetAlpha(0) -- only visible while hovering the window (see watcher below)
+grip:SetScript("OnMouseDown", function(self)
+    if S.locked then return end
+    self.sizing = true
+    -- anchor by the top-left corner so only the right edge moves while dragging
+    local left, top = frame:GetLeft(), frame:GetTop()
+    frame:ClearAllPoints()
+    frame:SetPoint("TOPLEFT", UIParent, "BOTTOMLEFT", left, top)
+    self:SetScript("OnUpdate", function()
+        local w = GetCursorPosition() / frame:GetEffectiveScale() - frame:GetLeft()
+        w = math.max(MinWidth(), math.min(900, w))
+        db.widths[S.view] = w
+        frame:SetWidth(w)
+    end)
+end)
+grip:SetScript("OnMouseUp", function(self)
+    self:SetScript("OnUpdate", nil)
+    self.sizing = false
+    SavePosition()
+end)
+grip:SetScript("OnDoubleClick", function()
+    db.widths[S.view] = nil
+    Samlar_Refresh() -- Refresh is defined further down
+end)
+grip:SetScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_TOPLEFT")
+    GameTooltip:SetText("Resize")
+    GameTooltip:AddLine("Drag: change width", 1, 1, 1)
+    GameTooltip:AddLine("Double-click: reset width", 0.6, 0.6, 0.6)
+    GameTooltip:Show()
+end)
+grip:SetScript("OnLeave", function() GameTooltip:Hide() end)
+
+-- show the grip only while the mouse is over the window (or while dragging it)
+local hover, hoverAcc = CreateFrame("Frame", nil, frame), 0
+hover:SetScript("OnUpdate", function(_, dt)
+    hoverAcc = hoverAcc + dt
+    if hoverAcc < 0.08 then return end
+    hoverAcc = 0
+    grip:SetAlpha((grip.sizing or frame:IsMouseOver()) and 1 or 0)
+end)
+
+---------------------------------------------------------------------------
+-- Rows
+---------------------------------------------------------------------------
+local function PositionColumns(holder, active, nameFS)
+    local off = 0
+    for i = #COLS, 1, -1 do
+        local fs = holder.c[COLS[i][1]]
+        if i <= active then
+            fs:ClearAllPoints()
+            fs:SetPoint("RIGHT", holder, "RIGHT", off, 0)
+            fs:SetWidth(COLS[i][2])
+            fs:Show()
+            off = off - COLS[i][2]
+        else
+            fs:Hide()
+        end
+    end
+    if nameFS then
+        nameFS:ClearAllPoints()
+        nameFS:SetPoint("LEFT", holder.icon, "RIGHT", 4, 0)
+        nameFS:SetPoint("RIGHT", holder, "RIGHT", off - 4, 0)
+    end
+end
+
+local function GetRow(i)
+    local row = rows[i]
+    if row then return row end
+
+    row = CreateFrame("Button", nil, frame)
+    row:SetHeight(ROW_H)
+    row:RegisterForClicks("RightButtonUp")
+    row:RegisterForDrag("LeftButton")
+
+    row.icon = row:CreateTexture(nil, "ARTWORK")
+    row.icon:SetSize(ROW_H - 4, ROW_H - 4)
+    row.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+
+    row.name = row:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    row.name:SetJustifyH("LEFT")
+    row.name:SetWordWrap(false)
+
+    row.c = {}
+    for _, col in ipairs(COLS) do
+        local fs = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        fs:SetJustifyH("RIGHT")
+        row.c[col[1]] = fs
+    end
+
+    row.x = CreateFrame("Button", nil, row)
+    row.x:SetSize(12, 12)
+    row.x:SetPoint("LEFT", 0, 0)
+    row.x:SetNormalFontObject("GameFontRedSmall")
+    row.x:SetText("x")
+    row.x:Hide()
+    row.x:SetScript("OnClick", function() Samlar_Remove(row.itemID) end)
+    row.x:SetScript("OnLeave", function() if not row:IsMouseOver() then row.x:Hide() end end)
+
+    row:SetScript("OnEnter", function(self)
+        if S.view ~= "compact" then self.x:Show() end
+        GameTooltip:SetOwner(self, "ANCHOR_LEFT")
+        if GameTooltip.SetItemByID then GameTooltip:SetItemByID(self.itemID)
+        else GameTooltip:SetHyperlink("item:" .. self.itemID) end
+        local info = self.info
+        if S.view == "compact" and info then
+            GameTooltip:AddLine(" ")
+            GameTooltip:AddDoubleLine("Have", tostring(info.have), 1, 1, 1, 1, 1, 1)
+            GameTooltip:AddDoubleLine("Farmed", tostring(info.gained), 1, 1, 1, 0, 1, 0)
+            GameTooltip:AddDoubleLine("Per hour", Short(info.rate), 1, 1, 1, 1, 1, 1)
+            GameTooltip:AddDoubleLine("AH (farmed)", Money(info.ahTotal > 0 and info.ahTotal or nil), 1, 1, 1)
+            GameTooltip:AddDoubleLine("Vendor (farmed)", Money(info.vTotal > 0 and info.vTotal or nil), 1, 1, 1)
+        end
+        GameTooltip:AddLine(" ")
+        GameTooltip:AddLine("Right-click: stop tracking", 0.6, 0.6, 0.6)
+        GameTooltip:Show()
+    end)
+    row:SetScript("OnLeave", function(self)
+        GameTooltip:Hide()
+        if not self.x:IsMouseOver() then self.x:Hide() end
+    end)
+    row:SetScript("OnClick", function(self) Samlar_Remove(self.itemID) end)
+    row:SetScript("OnReceiveDrag", AddFromCursor)
+    row:SetScript("OnDragStart", BeginMove)
+    row:SetScript("OnDragStop", EndMove)
+
+    rows[i] = row
+    return row
+end
+
+---------------------------------------------------------------------------
+-- Refresh
+---------------------------------------------------------------------------
+local function BuildList()
+    local list = {}
+    local hours = db.elapsed / 3600
+    local haveRate = db.elapsed >= 10
+    for _, id in ipairs(db.items) do
+        local gained = db.gained[id] or 0
+        local ah, vendor = AHPrice(id), VendorPrice(id)
+        list[#list + 1] = {
+            id = id,
+            name = (ItemName(id) or ""):lower(),
+            have = CountOf(id),
+            gained = gained,
+            rate = haveRate and gained / hours or 0,
+            ah = ah, vendor = vendor,
+            ahTotal = (ah or 0) * gained,
+            vTotal = (vendor or 0) * gained,
+        }
+    end
+
+    local mode = S.sort
+    if mode ~= "none" then
+        local function key(a) -- primary value, higher first
+            if mode == "ah" then return a.ahTotal, a.ah or 0 end
+            if mode == "vendor" then return a.vTotal, a.vendor or 0 end
+            if mode == "farmed" then return a.gained, 0 end
+            if mode == "have" then return a.have, 0 end
+        end
+        table.sort(list, function(a, b)
+            if mode == "name" then
+                if a.name ~= b.name then return a.name < b.name end
+                return a.id < b.id
+            end
+            local a1, a2 = key(a)
+            local b1, b2 = key(b)
+            if a1 ~= b1 then return a1 > b1 end
+            if a2 ~= b2 then return a2 > b2 end
+            if a.name ~= b.name then return a.name < b.name end
+            return a.id < b.id
+        end)
+    end
+    return list
+end
+
+local function HaveText(info)
+    local goal = db.goals[info.id]
+    if goal then
+        return ("|c%s%d|r/%d"):format(info.have >= goal and "ff00ff00" or "ffffffff", info.have, goal)
+    end
+    return tostring(info.have)
+end
+
+local function Refresh()
+    if not db then return end
+    local view = S.view
+    local compact = view == "compact"
+    local adv = view == "advanced"
+    local active = ACTIVE[view] or 3
+    local list = BuildList()
+    local n = #list
+    local hours = db.elapsed / 3600
+    local haveRate = db.elapsed >= 10
+    local totAH, totVendor = 0, 0
+
+    if not compact then
+        local anyGoal = false
+        for _, info in ipairs(list) do
+            if db.goals[info.id] then anyGoal = true break end
+        end
+        COLS[1][2] = anyGoal and 58 or 38
+        local w = math.max(MinWidth(), db.widths[view] or WIDTH[view])
+        if math.abs(frame:GetWidth() - w) > 0.5 then frame:SetWidth(w) end
+        PositionColumns(colHdr, active, nil)
+    end
+
+    timeText:SetText((running and "" or "|cff888888") .. Clock(db.elapsed))
+
+    local x = PAD + timeText:GetStringWidth() + 10 -- compact cursor
+
+    for i, info in ipairs(list) do
+        local row = GetRow(i)
+        row.itemID, row.info = info.id, info
+        row:ClearAllPoints()
+        row.icon:ClearAllPoints()
+        row.icon:SetTexture(ItemIcon(info.id) or 134400)
+
+        if compact then
+            row.name:Hide()
+            row.x:Hide()
+            for _, col in ipairs(COLS) do row.c[col[1]]:Hide() end
+            row.icon:SetPoint("LEFT", row, "LEFT", 0, 0)
+            local fs = row.c.have
+            fs:ClearAllPoints()
+            fs:SetPoint("LEFT", row.icon, "RIGHT", 3, 0)
+            fs:SetJustifyH("LEFT")
+            fs:SetWidth(0)
+            fs:SetText(HaveText(info))
+            fs:Show()
+            local w = (ROW_H - 4) + 3 + fs:GetStringWidth()
+            row:SetSize(w, ROW_H)
+            row:SetPoint("LEFT", frame, "LEFT", x, 0)
+            x = x + w + 8
+        else
+            local y = -(HEADER_H + COLH + (i - 1) * ROW_H)
+            row:SetPoint("TOPLEFT", frame, "TOPLEFT", PAD, y)
+            row:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -PAD, y)
+            row.icon:SetPoint("LEFT", row, "LEFT", 14, 0)
+            row.name:Show()
+            row.c.have:SetJustifyH("RIGHT")
+            PositionColumns(row, active, row.name)
+            row.name:SetText(ColoredName(info.id))
+
+            row.c.have:SetText(HaveText(info))
+            row.c.gain:SetText(info.gained > 0 and ("|cff00ff00+" .. Short(info.gained) .. "|r") or "|cff888888-|r")
+            row.c.rate:SetText(info.rate > 0 and Short(info.rate) or "|cff888888-|r")
+            if adv then
+                row.c.ah:SetText(Money(info.ah and info.ahTotal))
+                row.c.vendor:SetText(Money(info.vendor and info.vTotal))
+            end
+        end
+        totAH = totAH + info.ahTotal
+        totVendor = totVendor + info.vTotal
+        row:Show()
+    end
+    for i = n + 1, #rows do rows[i]:Hide() end
+
+    drop:ClearAllPoints()
+    if compact then
+        drop:SetSize(20, ROW_H)
+        drop:SetPoint("LEFT", frame, "LEFT", x, 0)
+        drop.text:SetText("+")
+        x = x + 20
+        foot1:Hide(); foot2:Hide()
+        frame:SetSize(x + 6 + 15 + PAD, COMPACT_H)
+    else
+        local dy = -(HEADER_H + COLH + n * ROW_H + 2)
+        drop:SetHeight(ROW_H)
+        drop:SetPoint("TOPLEFT", frame, "TOPLEFT", PAD, dy)
+        drop:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -PAD, dy)
+        drop.text:SetText("+ drop item to track")
+
+        foot1:SetShown(adv)
+        foot2:SetShown(adv)
+        if adv then
+            local ahPerHr = haveRate and totAH / hours or 0
+            local vPerHr = haveRate and totVendor / hours or 0
+            foot1:SetText("Total AH: " .. Money(totAH) .. "  |cff888888(" .. Money(ahPerHr) .. "/hr)|r")
+            foot2:SetText("Total vendor: " .. Money(totVendor) .. "  |cff888888(" .. Money(vPerHr) .. "/hr)|r")
+        end
+        frame:SetHeight(HEADER_H + COLH + n * ROW_H + ROW_H + 4 + (adv and FOOT_H or 0) + PAD + 6)
+    end
+
+    playBtn:SetNormalTexture(running and "Interface\\TimeManager\\PauseButton"
+        or "Interface\\TimeManager\\PlayButton")
+end
+Samlar_Refresh = Refresh
+
+---------------------------------------------------------------------------
+-- Style / layout
+---------------------------------------------------------------------------
+local function ApplyStyle()
+    local a = S.alpha
+    local st = S.style
+    if st == "classic" then
+        frame:SetBackdrop({
+            bgFile = "Interface\\Tooltips\\UI-Tooltip-Background",
+            edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border", edgeSize = 12,
+            insets = { left = 3, right = 3, top = 3, bottom = 3 },
+        })
+        frame:SetBackdropColor(0, 0, 0, a)
+        frame:SetBackdropBorderColor(0.6, 0.6, 0.6, math.min(1, a + 0.25))
+    elseif st == "flat" then
+        frame:SetBackdrop({
+            bgFile = "Interface\\Buttons\\WHITE8X8",
+            edgeFile = "Interface\\Buttons\\WHITE8X8", edgeSize = 1,
+            insets = { left = 1, right = 1, top = 1, bottom = 1 },
+        })
+        frame:SetBackdropColor(0.04, 0.04, 0.06, a)
+        frame:SetBackdropBorderColor(0.25, 0.25, 0.3, math.min(1, a + 0.25))
+    else -- minimal: no border, background only by opacity
+        frame:SetBackdrop({ bgFile = "Interface\\Buttons\\WHITE8X8" })
+        frame:SetBackdropColor(0, 0, 0, a)
+    end
+    drop:SetAlpha(st == "minimal" and 0.7 or 1)
+end
+
+function ApplyAll()
+    if not db then return end
+    local compact = S.view == "compact"
+    frame:SetScale(S.scale or 1)
+
+    title:SetShown(not compact)
+    close:SetShown(not compact)
+    gearBtn:SetShown(not compact)
+    resetBtn:SetShown(not compact)
+    playBtn:SetShown(not compact)
+    trashBtn:SetShown(not compact)
+    grip:SetShown(not compact and not S.locked) -- locking hides the grip too
+    colHdr:SetShown(not compact)
+
+    timeText:ClearAllPoints()
+    viewBtn:ClearAllPoints()
+    if compact then
+        timeText:SetPoint("LEFT", frame, "LEFT", PAD, 0)
+        viewBtn:SetPoint("RIGHT", frame, "RIGHT", -PAD, 0)
+    else
+        timeText:SetPoint("LEFT", title, "RIGHT", 8, 0)
+        gearBtn:ClearAllPoints()
+        gearBtn:SetPoint("RIGHT", close, "LEFT", -2, 0)
+        viewBtn:SetPoint("RIGHT", gearBtn, "LEFT", -3, 0)
+        resetBtn:ClearAllPoints()
+        resetBtn:SetPoint("RIGHT", viewBtn, "LEFT", -3, 0)
+        playBtn:ClearAllPoints()
+        playBtn:SetPoint("RIGHT", resetBtn, "LEFT", -3, 0)
+        trashBtn:ClearAllPoints()
+        trashBtn:SetPoint("RIGHT", playBtn, "LEFT", -3, 0)
+    end
+    viewBtn:SetNormalTexture(S.view == "advanced" and "Interface\\Buttons\\UI-MinusButton-Up"
+        or "Interface\\Buttons\\UI-PlusButton-Up")
+
+    PositionColumns(colHdr, ACTIVE[S.view] or 3, nil)
+    ApplyStyle()
+    Refresh()
+end
+
+---------------------------------------------------------------------------
+-- Tracking / timer
+---------------------------------------------------------------------------
+local function Rebaseline()
+    wipe(last)
+    for _, id in ipairs(db.items) do last[id] = CountOf(id) end
+end
+
+function Samlar_StartTimer() running = true; Refresh() end
+function Samlar_PauseTimer() running = false; Refresh() end
+
+function Samlar_ResetSession()
+    running = false
+    db.elapsed = 0
+    wipe(db.gained)
+    Rebaseline()
+    Refresh()
+end
+
+local function Scan()
+    for _, id in ipairs(db.items) do
+        local have = CountOf(id)
+        local prev = last[id]
+        if prev and have > prev then
+            db.gained[id] = (db.gained[id] or 0) + (have - prev)
+            if S.autoStart and not running then running = true end
+        end
+        last[id] = have
+    end
+end
+
+frame:SetScript("OnUpdate", function(_, dt)
+    if not running then return end
+    db.elapsed = db.elapsed + dt
+    tickAcc = tickAcc + dt
+    if tickAcc >= 1 then tickAcc = 0; Refresh() end
+end)
+
+function Samlar_Add(id)
+    if IndexOf(id) then Print("Already tracking that item."); return end
+    if #db.items >= MAX_ITEMS then Print("Item limit reached (" .. MAX_ITEMS .. ")."); return end
+    table.insert(db.items, id)
+    db.ignored[id] = nil
+    last[id] = CountOf(id)
+    if not db.shown then db.shown = true; frame:Show() end
+    Refresh()
+end
+
+function Samlar_Remove(id)
+    local i = IndexOf(id)
+    if not i then return end
+    table.remove(db.items, i)
+    db.goals[id], db.gained[id], last[id] = nil, nil, nil
+    db.ignored[id] = true -- don't let auto-track bring it straight back
+    GameTooltip:Hide()
+    Refresh()
+end
+
+function Samlar_ClearItems()
+    wipe(db.items); wipe(db.goals); wipe(db.gained); wipe(last)
+    Refresh()
+end
+
+StaticPopupDialogs["SAMLAR_CLEAR"] = {
+    text = "Samlar: stop tracking all %s items?",
+    button1 = YES,
+    button2 = NO,
+    OnAccept = function() Samlar_ClearItems() end,
+    timeout = 0,
+    whileDead = true,
+    hideOnEscape = true,
+    preferredIndex = 3,
+}
+
+-- Replace (merge=false) or extend (merge=true) the tracked list.
+local function ApplyList(items, goals, merge)
+    if not merge then
+        local keep = {}
+        for _, id in ipairs(items) do keep[id] = true end
+        for _, id in ipairs(db.items) do
+            if not keep[id] then
+                db.gained[id], db.goals[id], last[id] = nil, nil, nil
+            end
+        end
+        wipe(db.items)
+    end
+    for _, id in ipairs(items) do
+        if not IndexOf(id) and #db.items < MAX_ITEMS then
+            table.insert(db.items, id)
+            db.ignored[id] = nil
+            last[id] = CountOf(id)
+        end
+        if goals and goals[id] then db.goals[id] = goals[id] end
+    end
+    Refresh()
+end
+
+---------------------------------------------------------------------------
+-- Auto-track looted items
+---------------------------------------------------------------------------
+local function OnLoot(text, guid)
+    if not S.autoTrack then return end
+    if type(text) ~= "string" or guid ~= UnitGUID("player") then return end
+    local link = text:match("|Hitem:.-|h.-|h")
+    if not link then return end
+    local id, _, _, _, _, classID = ItemInstant(link)
+    if not id or IndexOf(id) or db.ignored[id] or #db.items >= MAX_ITEMS then return end
+    -- "trade": only trade goods (class 7); "any": every looted item, grey junk included
+    if S.autoFilter == "trade" and classID ~= 7 then return end
+    -- minimum value per item: the higher of AH and vendor price (unknown = 0)
+    local minV = S.autoMinValue or 0
+    if minV > 0 and math.max(AHPrice(id) or 0, VendorPrice(id) or 0) < minV then return end
+    Samlar_Add(id)
+    Print("Auto-tracking " .. link)
+end
+
+---------------------------------------------------------------------------
+-- Import / export (text format: SM1:itemID[=goal],itemID,...)
+---------------------------------------------------------------------------
+local function SerializeList(items, goals)
+    local t = {}
+    for _, id in ipairs(items) do
+        local g = goals and goals[id]
+        t[#t + 1] = g and (id .. "=" .. g) or tostring(id)
+    end
+    return "SM1:" .. table.concat(t, ",")
+end
+
+-- Strict parser: input is untrusted text, only digits are accepted.
+local function ParseList(str)
+    str = (str or ""):gsub("%s+", "")
+    local body = str:match("^SM1:(.*)$") or str:match("^FT1:(.*)$")
+    if not body then return nil, "Not a Samlar string (must start with SM1:)" end
+    local items, goals, seen = {}, {}, {}
+    for tok in body:gmatch("[^,]+") do
+        local id, goal = tok:match("^(%d+)=(%d+)$")
+        if not id then id = tok:match("^(%d+)$") end
+        id = tonumber(id)
+        if not id or id < 1 or id > 9999999 then
+            return nil, "Bad entry: " .. tok:sub(1, 20)
+        end
+        if not seen[id] then
+            seen[id] = true
+            items[#items + 1] = id
+            if goal and tonumber(goal) > 0 then goals[id] = tonumber(goal) end
+        end
+        if #items >= MAX_ITEMS then break end
+    end
+    if #items == 0 then return nil, "The list is empty" end
+    return items, goals
+end
+
+---------------------------------------------------------------------------
+-- Presets window
+---------------------------------------------------------------------------
+local pw
+local settings, BuildSettings -- defined further down; the presets flyout hangs off the settings window
+local PRESET_ROWS = 7
+
+local function CopyList(t) local c = {} for i, v in ipairs(t) do c[i] = v end return c end
+local function CopyMap(t) local c = {} for k, v in pairs(t) do c[k] = v end return c end
+
+local function BuildPresets()
+    if pw then return pw end
+    -- flyout: child of the settings window, so it moves and hides together with it
+    local f = CreateFrame("Frame", "SamlarPresets", BuildSettings(), BT)
+    f:SetSize(372, 440)
+    f:EnableMouse(true)
+    f:EnableMouseWheel(true)
+    f:SetBackdrop({
+        bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background",
+        edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border",
+        edgeSize = 16, insets = { left = 4, right = 4, top = 4, bottom = 4 },
+    })
+    f.offset = 0
+
+    local t = f:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+    t:SetPoint("TOP", 0, -14)
+    t:SetText("Presets & sharing")
+    local x = CreateFrame("Button", nil, f, "UIPanelCloseButton")
+    x:SetPoint("TOPRIGHT", -2, -2)
+
+    local status = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    status:SetPoint("BOTTOMLEFT", 22, 16)
+    status:SetWidth(330); status:SetJustifyH("LEFT")
+    local function Status(msg, good)
+        status:SetText((good and "|cff00ff00" or "|cffff5555") .. msg .. "|r")
+    end
+
+    -- save current list
+    local nl = f:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    nl:SetPoint("TOPLEFT", 24, -38)
+    nl:SetText("Save the tracked list as a preset")
+    local nameBox = CreateFrame("EditBox", nil, f, "InputBoxTemplate")
+    nameBox:SetSize(190, 22)
+    nameBox:SetPoint("TOPLEFT", 28, -52)
+    nameBox:SetAutoFocus(false)
+    nameBox:SetMaxLetters(32)
+    local saveBtn = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
+    saveBtn:SetSize(120, 22)
+    saveBtn:SetPoint("LEFT", nameBox, "RIGHT", 10, 0)
+    saveBtn:SetText("Save preset")
+
+    -- list
+    local ui = {}
+    local function SortedNames()
+        local names = {}
+        for name in pairs(db.presets) do names[#names + 1] = name end
+        table.sort(names, function(a, b) return a:lower() < b:lower() end)
+        return names
+    end
+
+    local info = f:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    info:SetPoint("TOPLEFT", 24, -86)
+
+    local function RefreshList()
+        local names = SortedNames()
+        local maxOff = math.max(0, #names - PRESET_ROWS)
+        f.offset = math.max(0, math.min(f.offset, maxOff))
+        info:SetText(#names == 0 and "No presets saved yet" or
+            ("Presets %d-%d of %d  (mouse wheel to scroll)"):format(
+                f.offset + 1, math.min(#names, f.offset + PRESET_ROWS), #names))
+        for i = 1, PRESET_ROWS do
+            local r, name = ui[i], names[f.offset + i]
+            if name then
+                r.name = name
+                r.label:SetText(("%s |cff888888(%d)|r"):format(name, #db.presets[name].items))
+                r:Show()
+            else
+                r:Hide()
+            end
+        end
+    end
+
+    local io -- import/export box, assigned below
+    local function Btn(parent, text, w)
+        local b = CreateFrame("Button", nil, parent, "UIPanelButtonTemplate")
+        b:SetSize(w, 20); b:SetText(text)
+        return b
+    end
+
+    for i = 1, PRESET_ROWS do
+        local r = CreateFrame("Frame", nil, f)
+        r:SetSize(330, 22)
+        r:SetPoint("TOPLEFT", 22, -102 - (i - 1) * 26)
+        r.label = r:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+        r.label:SetPoint("LEFT", 2, 0)
+        r.label:SetWidth(120); r.label:SetJustifyH("LEFT"); r.label:SetWordWrap(false)
+
+        local del = Btn(r, "x", 22);       del:SetPoint("RIGHT", 0, 0)
+        local exp = Btn(r, "Export", 50);  exp:SetPoint("RIGHT", del, "LEFT", -2, 0)
+        local mrg = Btn(r, "Merge", 48);   mrg:SetPoint("RIGHT", exp, "LEFT", -2, 0)
+        local lod = Btn(r, "Load", 42);    lod:SetPoint("RIGHT", mrg, "LEFT", -2, 0)
+
+        lod:SetScript("OnClick", function()
+            local p = db.presets[r.name]
+            if p then ApplyList(CopyList(p.items), CopyMap(p.goals), false); Status("Loaded '" .. r.name .. "'", true) end
+        end)
+        mrg:SetScript("OnClick", function()
+            local p = db.presets[r.name]
+            if p then ApplyList(CopyList(p.items), CopyMap(p.goals), true); Status("Merged '" .. r.name .. "'", true) end
+        end)
+        exp:SetScript("OnClick", function()
+            local p = db.presets[r.name]
+            if p then
+                io:SetText(SerializeList(p.items, p.goals))
+                io:HighlightText(); io:SetFocus()
+                Status("Exported '" .. r.name .. "' - copy it with Ctrl+C", true)
+            end
+        end)
+        del:SetScript("OnClick", function()
+            db.presets[r.name] = nil
+            RefreshList()
+            Status("Deleted preset", true)
+        end)
+        ui[i] = r
+    end
+
+    local function SavePreset()
+        local name = (nameBox:GetText() or ""):gsub("|", ""):gsub("^%s+", ""):gsub("%s+$", "")
+        if name == "" then Status("Enter a preset name first", false) return end
+        if #db.items == 0 then Status("Nothing tracked - nothing to save", false) return end
+        local existed = db.presets[name] ~= nil
+        db.presets[name] = { items = CopyList(db.items), goals = CopyMap(db.goals) }
+        nameBox:SetText(""); nameBox:ClearFocus()
+        RefreshList()
+        Status((existed and "Updated '" or "Saved '") .. name .. "'", true)
+    end
+    saveBtn:SetScript("OnClick", SavePreset)
+    nameBox:SetScript("OnEnterPressed", SavePreset)
+    nameBox:SetScript("OnEscapePressed", nameBox.ClearFocus)
+
+    -- import / export
+    local il = f:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    il:SetPoint("TOPLEFT", 24, -296)
+    il:SetText("Share the tracked list as text (export / import)")
+    io = CreateFrame("EditBox", nil, f, "InputBoxTemplate")
+    io:SetSize(310, 22)
+    io:SetPoint("TOPLEFT", 28, -312)
+    io:SetAutoFocus(false)
+    io:SetMaxLetters(4000)
+    io:SetScript("OnEscapePressed", io.ClearFocus)
+
+    local bExp = Btn(f, "Export current", 104); bExp:SetPoint("TOPLEFT", 22, -342)
+    local bMrg = Btn(f, "Import: merge", 100);  bMrg:SetPoint("LEFT", bExp, "RIGHT", 4, 0)
+    local bRep = Btn(f, "Import: replace", 104); bRep:SetPoint("LEFT", bMrg, "RIGHT", 4, 0)
+
+    bExp:SetScript("OnClick", function()
+        if #db.items == 0 then Status("Nothing tracked to export", false) return end
+        io:SetText(SerializeList(db.items, db.goals))
+        io:HighlightText(); io:SetFocus()
+        Status("Exported - copy it with Ctrl+C", true)
+    end)
+    local function Import(merge)
+        local items, goals = ParseList(io:GetText())
+        if not items then Status(goals, false) return end
+        ApplyList(items, goals, merge)
+        Status(("Imported %d items (%s)"):format(#items, merge and "merged" or "replaced"), true)
+    end
+    bMrg:SetScript("OnClick", function() Import(true) end)
+    bRep:SetScript("OnClick", function() Import(false) end)
+
+    f:SetScript("OnMouseWheel", function(self, delta)
+        self.offset = self.offset - delta
+        RefreshList()
+    end)
+    f:SetScript("OnShow", function() status:SetText(""); RefreshList() end)
+
+    f:Hide() -- frames are created shown; start hidden so the first toggle opens it
+    pw = f
+    return f
+end
+
+-- open the flyout on the right of the settings window, or on the left if there is no room
+local function PlaceFlyout()
+    if not (pw and settings) then return end
+    pw:ClearAllPoints()
+    if (settings:GetRight() or 0) + pw:GetWidth() > (UIParent:GetRight() or 0) then
+        pw:SetPoint("TOPRIGHT", settings, "TOPLEFT", 4, 0)
+    else
+        pw:SetPoint("TOPLEFT", settings, "TOPRIGHT", -4, 0)
+    end
+end
+
+function Samlar_TogglePresets()
+    local s = BuildSettings()
+    local f = BuildPresets()
+    if not s:IsShown() then
+        s:Show(); f:Show()
+    else
+        f:SetShown(not f:IsShown())
+    end
+    PlaceFlyout()
+end
+
+---------------------------------------------------------------------------
+-- Minimap button (no libraries): left-click toggles window, right-click settings,
+-- drag to move around the minimap.
+---------------------------------------------------------------------------
+local atan2 = math.atan2 or function(y, x) return math.atan(y, x) end
+local mm = CreateFrame("Button", "SamlarMinimapButton", Minimap)
+mm:SetSize(31, 31)
+mm:SetFrameStrata("MEDIUM")
+mm:SetFrameLevel(8)
+mm:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+mm:RegisterForDrag("LeftButton")
+mm:SetHighlightTexture("Interface\\Minimap\\UI-Minimap-ZoomButton-Highlight")
+local mmBg = mm:CreateTexture(nil, "BACKGROUND")
+mmBg:SetSize(20, 20); mmBg:SetPoint("TOPLEFT", 7, -5)
+mmBg:SetTexture("Interface\\Minimap\\UI-Minimap-Background")
+local mmIcon = mm:CreateTexture(nil, "ARTWORK")
+mmIcon:SetSize(17, 17); mmIcon:SetPoint("TOPLEFT", 7, -6)
+mmIcon:SetTexture("Interface\\Icons\\INV_Misc_Herb_01")
+mmIcon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+local mmRing = mm:CreateTexture(nil, "OVERLAY")
+mmRing:SetSize(53, 53); mmRing:SetPoint("TOPLEFT")
+mmRing:SetTexture("Interface\\Minimap\\MiniMap-TrackingBorder")
+
+local function PlaceMinimapButton()
+    local a = math.rad(S.minimapAngle or 215)
+    local r = Minimap:GetWidth() / 2 + 5
+    mm:ClearAllPoints()
+    mm:SetPoint("CENTER", Minimap, "CENTER", math.cos(a) * r, math.sin(a) * r)
+end
+
+function Samlar_UpdateMinimap()
+    if not S then return end
+    mm:SetShown(S.showMinimap)
+    PlaceMinimapButton()
+end
+
+mm:SetScript("OnClick", function(_, button)
+    if button == "RightButton" then
+        Samlar_ToggleSettings()
+    else
+        db.shown = not frame:IsShown()
+        frame:SetShown(db.shown)
+    end
+end)
+mm:SetScript("OnDragStart", function(self)
+    self:SetScript("OnUpdate", function()
+        local mx, my = Minimap:GetCenter()
+        local cx, cy = GetCursorPosition()
+        local sc = Minimap:GetEffectiveScale()
+        S.minimapAngle = math.deg(atan2(cy / sc - my, cx / sc - mx))
+        PlaceMinimapButton()
+    end)
+end)
+mm:SetScript("OnDragStop", function(self) self:SetScript("OnUpdate", nil) end)
+mm:SetScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_LEFT")
+    GameTooltip:SetText("Samlar")
+    GameTooltip:AddLine("Left-click: show/hide window", 1, 1, 1)
+    GameTooltip:AddLine("Right-click: settings", 1, 1, 1)
+    GameTooltip:AddLine("Drag: move button", 0.6, 0.6, 0.6)
+    GameTooltip:Show()
+end)
+mm:SetScript("OnLeave", function() GameTooltip:Hide() end)
+
+---------------------------------------------------------------------------
+-- Settings window
+---------------------------------------------------------------------------
+function BuildSettings()
+    if settings then return settings end
+    local f = CreateFrame("Frame", "SamlarSettings", UIParent, BT)
+    f:SetSize(280, 500)
+    local sp = db.settingsPoint
+    if sp then f:SetPoint(sp[1], UIParent, sp[3], sp[4], sp[5]) else f:SetPoint("CENTER") end
+    f:SetFrameStrata("DIALOG")
+    f:SetClampedToScreen(true)
+    f:SetMovable(true)
+    f:EnableMouse(true)
+    f:RegisterForDrag("LeftButton")
+    f:SetScript("OnDragStart", f.StartMoving)
+    f:SetScript("OnDragStop", function(self)
+        self:StopMovingOrSizing()
+        local p, _, rp, x, y = self:GetPoint()
+        db.settingsPoint = { p, "UIParent", rp, x, y } -- remembered between sessions
+        PlaceFlyout()
+    end)
+    f:SetBackdrop({
+        bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background",
+        edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border",
+        edgeSize = 16, insets = { left = 4, right = 4, top = 4, bottom = 4 },
+    })
+    tinsert(UISpecialFrames, "SamlarSettings")
+    f.updaters = {}
+
+    local t = f:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+    t:SetPoint("TOP", 0, -14)
+    t:SetText("Samlar settings")
+    local x = CreateFrame("Button", nil, f, "UIPanelCloseButton")
+    x:SetPoint("TOPRIGHT", -2, -2)
+
+    local y = -42
+    local function Cycle(label, key, options)
+        local b = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
+        b:SetSize(250, 22)
+        b:SetPoint("TOP", 0, y); y = y - 28
+        local function update()
+            for _, o in ipairs(options) do
+                if o[1] == S[key] then b:SetText(label .. ": " .. o[2]) return end
+            end
+        end
+        b:SetScript("OnClick", function()
+            local idx = 1
+            for i, o in ipairs(options) do if o[1] == S[key] then idx = i end end
+            S[key] = options[idx % #options + 1][1]
+            update(); ApplyAll()
+        end)
+        f.updaters[#f.updaters + 1] = update
+    end
+
+    Cycle("View", "view", { { "simple", "Simple" }, { "advanced", "Advanced" }, { "compact", "Compact" } })
+    Cycle("Style", "style", { { "classic", "Classic" }, { "flat", "Flat" }, { "minimal", "Minimal (no border)" } })
+    Cycle("Price source", "priceSource", {
+        { "auto", "Auto" }, { "auctionator", "Auctionator" }, { "tsm", "TSM (DBMarket)" }, { "none", "Off" },
+    })
+    Cycle("Sort", "sort", {
+        { "none", "None" }, { "name", "Name" }, { "vendor", "Vendor value" },
+        { "ah", "AH value" }, { "farmed", "Farmed count" }, { "have", "Have count" },
+    })
+
+    -- opacity
+    local ol = f:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+    ol:SetPoint("TOPLEFT", 20, y - 4)
+    local function opacityText() ol:SetText(("Background opacity: %d%%"):format(S.alpha * 100 + 0.5)) end
+    local function step(d)
+        S.alpha = math.max(0, math.min(1, math.floor(S.alpha * 20 + 0.5) / 20 + d))
+        opacityText(); ApplyAll()
+    end
+    local plus = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
+    plus:SetSize(24, 22); plus:SetText("+"); plus:SetPoint("TOPRIGHT", -16, y)
+    plus:SetScript("OnClick", function() step(0.05) end)
+    local minus = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
+    minus:SetSize(24, 22); minus:SetText("-"); minus:SetPoint("RIGHT", plus, "LEFT", -2, 0)
+    minus:SetScript("OnClick", function() step(-0.05) end)
+    f.updaters[#f.updaters + 1] = opacityText
+    y = y - 30
+
+    -- window scale slider (custom, no template dependencies)
+    local sl_label = f:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+    sl_label:SetPoint("TOPLEFT", 20, y - 2)
+    local sl = CreateFrame("Slider", nil, f)
+    sl:SetOrientation("HORIZONTAL")
+    sl:SetSize(110, 16)
+    sl:SetPoint("TOPRIGHT", -18, y - 1)
+    sl:SetMinMaxValues(0.6, 1.8)
+    sl:SetValueStep(0.05)
+    if sl.SetObeyStepOnDrag then sl:SetObeyStepOnDrag(true) end
+    local track = sl:CreateTexture(nil, "BACKGROUND")
+    track:SetColorTexture(0.35, 0.35, 0.35, 0.9)
+    track:SetHeight(4)
+    track:SetPoint("LEFT"); track:SetPoint("RIGHT")
+    sl:SetThumbTexture("Interface\\Buttons\\UI-SliderBar-Button-Horizontal")
+    local function scaleText() sl_label:SetText(("Window scale: %d%%"):format((S.scale or 1) * 100 + 0.5)) end
+    sl:SetScript("OnValueChanged", function(_, v)
+        v = math.floor(v * 20 + 0.5) / 20
+        if S.scale ~= v then S.scale = v; ApplyAll() end
+        scaleText()
+    end)
+    f.updaters[#f.updaters + 1] = function() sl:SetValue(S.scale or 1); scaleText() end
+    y = y - 30
+
+    local function Check(label, key, after)
+        local c = CreateFrame("CheckButton", nil, f, "UICheckButtonTemplate")
+        c:SetSize(24, 24)
+        c:SetPoint("TOPLEFT", 16, y); y = y - 26
+        local fs = c:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+        fs:SetPoint("LEFT", c, "RIGHT", 4, 0)
+        fs:SetText(label)
+        c:SetScript("OnClick", function(self)
+            S[key] = self:GetChecked() and true or false
+            if after then after() end
+        end)
+        f.updaters[#f.updaters + 1] = function() c:SetChecked(S[key]) end
+    end
+
+    Check("Start timer on first farmed item", "autoStart")
+    Check("Count bank / reagent bank too", "includeBank", function() Rebaseline(); Refresh() end)
+    Check("Lock window position and size", "locked", ApplyAll)
+    Check("Show minimap button", "showMinimap", function() Samlar_UpdateMinimap() end)
+    Check("Auto-track items I loot", "autoTrack")
+    y = y - 2
+    Cycle("Auto-track", "autoFilter", { { "trade", "Trade goods only" }, { "any", "All items (incl. grey)" } })
+
+    -- minimum value for auto-track (e.g. 50s, 1g, 1g 50s)
+    local mvl = f:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+    mvl:SetPoint("TOPLEFT", 20, y - 4)
+    mvl:SetText("Min item value:")
+    local mv = CreateFrame("EditBox", nil, f, "InputBoxTemplate")
+    mv:SetSize(110, 22)
+    mv:SetPoint("TOPRIGHT", -22, y)
+    mv:SetAutoFocus(false)
+    mv:SetMaxLetters(20)
+    local function mvShow() mv:SetText((S.autoMinValue or 0) > 0 and PlainMoney(S.autoMinValue) or "0") end
+    mv:SetScript("OnEnterPressed", function(self) self:ClearFocus() end)
+    mv:SetScript("OnEscapePressed", function(self) mvShow(); self:ClearFocus() end)
+    mv:SetScript("OnEditFocusLost", function(self)
+        local v = ParseMoney(self:GetText())
+        if v then S.autoMinValue = v end
+        mvShow()
+    end)
+    mv:SetScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+        GameTooltip:SetText("Minimum value per item")
+        GameTooltip:AddLine("e.g. 50s, 1g, 1g 50s. 0 = no minimum.", 1, 1, 1)
+        GameTooltip:AddLine("Uses the higher of AH and vendor price.", 0.6, 0.6, 0.6)
+        GameTooltip:Show()
+    end)
+    mv:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    f.updaters[#f.updaters + 1] = mvShow
+    y = y - 28
+
+    local rb = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
+    rb:SetSize(122, 22); rb:SetText("Reset session"); rb:SetPoint("TOPLEFT", 16, y - 4)
+    rb:SetScript("OnClick", Samlar_ResetSession)
+    local cb = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
+    cb:SetSize(122, 22); cb:SetText("Clear all items"); cb:SetPoint("LEFT", rb, "RIGHT", 6, 0)
+    cb:SetScript("OnClick", Samlar_ClearItems)
+    y = y - 30
+
+    local pb = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
+    pb:SetSize(250, 22); pb:SetText("Presets & import / export..."); pb:SetPoint("TOP", 0, y - 4)
+    pb:SetScript("OnClick", function() Samlar_TogglePresets() end)
+
+    local pv = f:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    pv:SetPoint("BOTTOMLEFT", 20, 14)
+    f.updaters[#f.updaters + 1] = function() pv:SetText("Price addons detected: " .. ProviderText()) end
+
+    f:SetScript("OnShow", function() for _, u in ipairs(f.updaters) do u() end end)
+    f:SetScript("OnHide", function() if pw then pw:Hide() end end)
+    f:Hide() -- frames are created shown; start hidden so the first toggle opens it
+    settings = f
+    return f
+end
+
+function Samlar_ToggleSettings()
+    local f = BuildSettings()
+    f:SetShown(not f:IsShown())
+end
+
+---------------------------------------------------------------------------
+-- Slash commands
+---------------------------------------------------------------------------
+local HELP = {
+    "/samlar  - show/hide the window;  /samlar config  - settings;  /samlar presets",
+    "/samlar add <item link | id | name>   /samlar remove <item>   /samlar goal <item> <n>",
+    "/samlar start | pause | reset   - timer and session",
+    "/samlar view simple|advanced|compact   /samlar style classic|flat|minimal   /samlar opacity <0-100>",
+    "/samlar sort none|name|vendor|ah|farmed|have   /samlar auto  - toggle auto-track looted items",
+    "/samlar minvalue <50s|1g|1g 50s|0>  - minimum item value for auto-track",
+    "/samlar scale <60-180>   /samlar minimap  - window size, toggle minimap button",
+    "/samlar bank | show | hide | clear",
+}
+
+SLASH_SAMLAR1 = "/samlar"
+SLASH_SAMLAR2 = "/sam"
+SlashCmdList.SAMLAR = function(msg)
+    local cmd, rest = msg:match("^%s*(%S*)%s*(.-)%s*$")
+    cmd = cmd:lower()
+
+    if cmd == "add" then
+        local id = ResolveItem(rest)
+        if id then Samlar_Add(id) else Print("Unknown item. Shift-click an item link or use its ID.") end
+    elseif cmd == "remove" or cmd == "rm" then
+        local id = ResolveItem(rest)
+        if id and IndexOf(id) then Samlar_Remove(id) else Print("Not tracking that item.") end
+    elseif cmd == "goal" then
+        local link, num = rest:match("^(.-)%s*(%d+)$")
+        local id = ResolveItem(link)
+        if id and IndexOf(id) and num then
+            num = tonumber(num)
+            db.goals[id] = num > 0 and num or nil
+            Refresh()
+        else
+            Print("Usage: /samlar goal <tracked item> <number>")
+        end
+    elseif cmd == "start" then Samlar_StartTimer()
+    elseif cmd == "pause" then Samlar_PauseTimer()
+    elseif cmd == "reset" then Samlar_ResetSession()
+    elseif cmd == "view" and NEXT_VIEW[rest] then
+        S.view = rest; ApplyAll()
+    elseif cmd == "style" and (rest == "classic" or rest == "flat" or rest == "minimal") then
+        S.style = rest; ApplyAll()
+    elseif cmd == "sort" and (rest == "none" or rest == "name" or rest == "vendor" or rest == "ah" or rest == "farmed" or rest == "have") then
+        S.sort = rest; Refresh()
+    elseif cmd == "opacity" and tonumber(rest) then
+        S.alpha = math.max(0, math.min(100, tonumber(rest))) / 100; ApplyAll()
+    elseif cmd == "scale" and tonumber(rest) then
+        S.scale = math.max(0.6, math.min(1.8, tonumber(rest) / 100)); ApplyAll()
+    elseif cmd == "lock" then
+        S.locked = not S.locked
+        Print("Window position and size " .. (S.locked and "locked" or "unlocked"))
+        ApplyAll()
+    elseif cmd == "minimap" then
+        S.showMinimap = not S.showMinimap; Samlar_UpdateMinimap()
+    elseif cmd == "auto" then
+        S.autoTrack = not S.autoTrack
+        Print("Auto-track looted items: " .. (S.autoTrack and "on" or "off"))
+    elseif cmd == "minvalue" then
+        local v = ParseMoney(rest)
+        if v then
+            S.autoMinValue = v
+            Print("Auto-track minimum item value: " .. (v > 0 and PlainMoney(v) or "none"))
+        else
+            Print("Usage: /samlar minvalue 50s   (also 1g, 1g 50s; 0 = none)")
+        end
+    elseif cmd == "presets" then
+        Samlar_TogglePresets()
+    elseif cmd == "bank" then
+        S.includeBank = not S.includeBank
+        Print("Include bank: " .. (S.includeBank and "on" or "off"))
+        Rebaseline(); Refresh()
+    elseif cmd == "config" or cmd == "options" or cmd == "settings" then
+        Samlar_ToggleSettings()
+    elseif cmd == "show" then db.shown = true; frame:Show()
+    elseif cmd == "hide" then db.shown = false; frame:Hide()
+    elseif cmd == "toggle" or cmd == "" then
+        db.shown = not frame:IsShown(); frame:SetShown(db.shown)
+    elseif cmd == "clear" then
+        Samlar_ClearItems()
+    else
+        for _, line in ipairs(HELP) do Print(line) end
+    end
+end
+
+---------------------------------------------------------------------------
+-- Events
+---------------------------------------------------------------------------
+local ev = CreateFrame("Frame")
+ev:RegisterEvent("ADDON_LOADED")
+ev:SetScript("OnEvent", function(_, event, arg1, ...)
+    if event == "ADDON_LOADED" then
+        if arg1 ~= ADDON then return end
+        SamlarDB = SamlarDB or {}
+        db = SamlarDB
+        MergeDefaults(db, defaults)
+        S = db.s
+
+        local p = db.point
+        frame:ClearAllPoints()
+        frame:SetPoint(p[1], UIParent, p[3], p[4], p[5])
+        frame:SetShown(db.shown)
+
+        ev:RegisterEvent("BAG_UPDATE_DELAYED")
+        ev:RegisterEvent("PLAYERBANKSLOTS_CHANGED")
+        ev:RegisterEvent("GET_ITEM_INFO_RECEIVED")
+        ev:RegisterEvent("PLAYER_ENTERING_WORLD")
+        ev:RegisterEvent("CURSOR_CHANGED")
+        ev:RegisterEvent("CHAT_MSG_LOOT")
+        if C_EventUtils and C_EventUtils.IsEventValid("PLAYERREAGENTBANKSLOTS_CHANGED") then
+            ev:RegisterEvent("PLAYERREAGENTBANKSLOTS_CHANGED")
+        end
+        ApplyAll()
+        Samlar_UpdateMinimap()
+    elseif event == "PLAYER_ENTERING_WORLD" then
+        Rebaseline() -- items gained while logged out don't count as farmed
+        Refresh()
+    elseif event == "CURSOR_CHANGED" then
+        local kind = GetCursorInfo()
+        drop.text:SetTextColor(kind == "item" and 1 or 0.5, kind == "item" and 0.82 or 0.5, kind == "item" and 0 or 0.5)
+    elseif event == "CHAT_MSG_LOOT" then
+        -- args after text: ... guid is the 12th event argument overall
+        if issecretvalue and issecretvalue(arg1) then return end
+        local guid = select(11, ...)
+        pcall(OnLoot, arg1, guid)
+    elseif event == "GET_ITEM_INFO_RECEIVED" then
+        Refresh()
+    else -- bag/bank updates
+        Scan()
+        Refresh()
+    end
+end)

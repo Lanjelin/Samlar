@@ -1,0 +1,26 @@
+# Package and publish to CurseForge (and a GitHub release) when an annotated tag is pushed.
+#   git tag -a v1.0.1 -m "v1.0.1" && git push --tags
+name: Package and release
+
+on:
+  push:
+    tags:
+      - '**'
+
+permissions:
+  contents: write   # lets the packager create the GitHub release
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+      GITHUB_OAUTH: ${{ secrets.GITHUB_TOKEN }}   # provided automatically
+    steps:
+      - name: Clone project
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0   # full history and tags, needed by the packager
+
+      - name: Package and release
+        uses: BigWigsMods/packager@v2
