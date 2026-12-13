@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.2.0 - 2026-12-13
+
+- Header buttons only show while the mouse is over the window.
+- All header icons redrawn in one consistent style; fixes the missing play/pause icon.
+- New option: turn off the timer and per-hour stats (removes the timer, its buttons and the /hr numbers).
+- New option: hide the title and column headings.
+- Item tooltips only appear when hovering an item's icon or name.
+- Removed the red "x" on item rows; right-click removes an item.
+- Tighter left edge: removed the extra gutter beside the item icons.
+- Fixed: a few settings and preset edge cases that could raise errors.
+
 ## 1.1.0 - 2026-12-13
 
 - Set a goal by clicking an item's count (0 clears it); count and goal turn green when reached.
@@ -7,7 +18,7 @@
 - Resize grip (shows on hover, hidden when locked); narrower number columns.
 - Sort by have count.
 - Presets and import/export open as a flyout next to settings; settings remember their position.
-- Clear-all button in the header; the row "x" is gone, right-click removes an item.
+- Clear-all button in the header.
 - Fixed: settings and presets needed two clicks to open the first time.
 
 ## 1.0.0 - 2026-12-12
