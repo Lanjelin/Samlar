@@ -3,7 +3,7 @@ local ADDON = ...
 ---------------------------------------------------------------------------
 -- State / defaults
 ---------------------------------------------------------------------------
-local db, S               -- saved variables, settings sub-table
+local db, S, ch           -- saved variables, settings sub-table, this character's data
 local last = {}           -- last seen counts (memory only)
 local rows = {}
 local running = false
@@ -25,14 +25,21 @@ local WIDTH = { simple = 250, advanced = 400 }   -- default widths; resizable wi
 local ACTIVE = { simple = 3, advanced = 5 }
 local NEXT_VIEW = { simple = "advanced", advanced = "compact", compact = "simple" }
 
-local defaults = {
+-- Everything below is stored per character (db.chars[name-realm]).
+local CHAR_DEFAULTS = {
     items = {},        -- ordered list of itemIDs
     goals = {},        -- [itemID] = number
     gained = {},       -- [itemID] = farmed this session
-    presets = {},      -- [name] = { items = {...}, goals = {...} }
     ignored = {},      -- [itemID] = true: removed by user, skip in auto-track
-    widths = {},       -- [view] = user-chosen window width
     elapsed = 0,       -- session seconds
+    bags = {},         -- [itemID] = count carried in bags (snapshot of every item)
+    bank = {},         -- [itemID] = count in the bank, as of the last bank visit
+}
+
+local defaults = {
+    chars = {},        -- [name-realm] = per-character data, see CHAR_DEFAULTS
+    presets = {},      -- [name] = { items = {...}, goals = {...} }
+    widths = {},       -- [view] = user-chosen window width
     shown = true,
     point = { "CENTER", "UIParent", "CENTER", 300, 0 },
     s = {
@@ -45,6 +52,7 @@ local defaults = {
         hideText = false,       -- hide the title and the column headings
         timerEnabled = true,    -- false: no timer, no timer buttons, no per-hour numbers
         includeBank = false,
+        countAlts = false,      -- show what your other characters carry: Have 25 (12)
         locked = false,
         scale = 1.0,
         showMinimap = true,
@@ -180,6 +188,91 @@ end
 
 local function CountOf(id) return ItemCount(id, S.includeBank) end
 
+---------------------------------------------------------------------------
+-- Inventory snapshots: every character saves what it carries, so any other
+-- character can show it. The scan covers all items, tracked or not.
+---------------------------------------------------------------------------
+local CC = C_Container
+local function NumSlots(bag)
+    local f = (CC and CC.GetContainerNumSlots) or GetContainerNumSlots
+    return f and f(bag) or 0
+end
+local function SlotItem(bag, slot)
+    if CC and CC.GetContainerItemInfo then
+        local info = CC.GetContainerItemInfo(bag, slot)
+        if info then return info.itemID, info.stackCount end
+    elseif GetContainerItemInfo then
+        local _, count, _, _, _, _, _, _, _, id = GetContainerItemInfo(bag, slot)
+        return id, count
+    end
+end
+local function BagIDs()
+    local ids, n = {}, NUM_TOTAL_EQUIPPED_BAG_SLOTS or NUM_BAG_SLOTS or 4
+    for b = 0, n do ids[#ids + 1] = b end
+    return ids
+end
+local function BankIDs()
+    local ids, n = { BANK_CONTAINER or -1 }, NUM_TOTAL_EQUIPPED_BAG_SLOTS or NUM_BAG_SLOTS or 4
+    for b = n + 1, n + (NUM_BANKBAGSLOTS or 7) do ids[#ids + 1] = b end
+    if REAGENTBANK_CONTAINER then ids[#ids + 1] = REAGENTBANK_CONTAINER end
+    return ids
+end
+local function CountBags(ids)
+    local t = {}
+    for _, bag in ipairs(ids) do
+        for slot = 1, NumSlots(bag) do
+            local id, n = SlotItem(bag, slot)
+            if id then t[id] = (t[id] or 0) + (n or 1) end
+        end
+    end
+    return t
+end
+
+local bankOpen = false
+local function ScanInventory()
+    if not ch then return end
+    ch.bags = CountBags(BagIDs())
+    -- the bank can only be read while it is open; otherwise keep the last snapshot
+    if bankOpen and NumSlots(BANK_CONTAINER or -1) > 0 then ch.bank = CountBags(BankIDs()) end
+end
+
+-- What the other characters hold of an item, and who holds it.
+local function AltCounts(id)
+    local total, list = 0, {}
+    for _, c in pairs(db.chars) do
+        if c ~= ch then
+            local n = (c.bags and c.bags[id] or 0) + (S.includeBank and c.bank and c.bank[id] or 0)
+            if n > 0 then
+                total = total + n
+                local name = c.name or "?"
+                if c.realm and ch and c.realm ~= ch.realm then name = name .. "-" .. c.realm end
+                list[#list + 1] = { name = name, class = c.class, n = n }
+            end
+        end
+    end
+    table.sort(list, function(a, b) if a.n ~= b.n then return a.n > b.n end return a.name < b.name end)
+    return total, list
+end
+
+local function AddCharLine(name, class, n)
+    local col = RAID_CLASS_COLORS and class and RAID_CLASS_COLORS[class]
+    GameTooltip:AddDoubleLine(name, tostring(n), col and col.r or 1, col and col.g or 1, col and col.b or 1, 1, 1, 1)
+end
+
+-- Per-character breakdown, shown when hovering the count. Returns false if there is nothing to show.
+local function ShowAltTip(row, owner)
+    if not S.countAlts then return false end
+    local total, list = AltCounts(row.itemID)
+    if total == 0 then return false end
+    GameTooltip:SetOwner(owner, "ANCHOR_LEFT")
+    GameTooltip:SetText(ItemName(row.itemID) or "Characters")
+    AddCharLine((ch.name or "This character") .. " (this)", ch.class, CountOf(row.itemID))
+    for _, a in ipairs(list) do AddCharLine(a.name, a.class, a.n) end
+    GameTooltip:AddDoubleLine("Total", tostring(CountOf(row.itemID) + total), 1, 0.82, 0, 1, 0.82, 0)
+    GameTooltip:Show()
+    return true
+end
+
 local function ColoredName(id)
     local name = ItemName(id)
     if not name then return "Item " .. id end
@@ -191,7 +284,7 @@ local function ColoredName(id)
 end
 
 local function IndexOf(id)
-    for i, v in ipairs(db.items) do if v == id then return i end end
+    for i, v in ipairs(ch.items) do if v == id then return i end end
 end
 
 local function ResolveItem(text)
@@ -444,8 +537,8 @@ function playBtn:SetRunning(on) ShowIcon(self, on and "pause" or "play") end
 playBtn:SetRunning(false)
 
 trashBtn = IconButton(nil, "Clear all tracked items", function()
-    if #db.items == 0 then return end
-    StaticPopup_Show("SAMLAR_CLEAR", #db.items)
+    if #ch.items == 0 then return end
+    StaticPopup_Show("SAMLAR_CLEAR", #ch.items)
 end)
 DrawIcon(trashBtn, "trash")
 
@@ -605,6 +698,9 @@ local function PositionColumns(holder, active, nameFS)
     end
 end
 
+local measureFS = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+measureFS:SetAlpha(0)
+
 local function GetRow(i)
     local row = rows[i]
     if row then return row end
@@ -643,6 +739,11 @@ local function GetRow(i)
             end
             GameTooltip:AddDoubleLine("AH (farmed)", Money(info.ahTotal > 0 and info.ahTotal or nil), 1, 1, 1)
             GameTooltip:AddDoubleLine("Vendor (farmed)", Money(info.vTotal > 0 and info.vTotal or nil), 1, 1, 1)
+            if S.countAlts and (info.alts or 0) > 0 then
+                local _, list = AltCounts(self.itemID)
+                GameTooltip:AddLine(" ")
+                for _, a in ipairs(list) do AddCharLine(a.name, a.class, a.n) end
+            end
         end
         GameTooltip:AddLine(" ")
         if S.view ~= "compact" then
@@ -681,8 +782,8 @@ local function GetRow(i)
             StaticPopup_Show("SAMLAR_GOAL", ItemName(row.itemID) or ("item " .. row.itemID), nil, row.itemID)
         end
     end)
-    hb:SetScript("OnEnter", function() row:GetScript("OnEnter")(row) end)
-    hb:SetScript("OnLeave", function() row:GetScript("OnLeave")(row) end)
+    hb:SetScript("OnEnter", function() ShowAltTip(row, hb) end)
+    hb:SetScript("OnLeave", function() GameTooltip:Hide() end)
     hb:SetScript("OnDragStart", BeginMove)
     hb:SetScript("OnDragStop", EndMove)
     row.haveBtn = hb
@@ -713,13 +814,16 @@ end
 ---------------------------------------------------------------------------
 local function BuildList()
     local list = {}
-    local hours = db.elapsed / 3600
-    local haveRate = db.elapsed >= 10
-    for _, id in ipairs(db.items) do
-        local gained = db.gained[id] or 0
+    local hours = ch.elapsed / 3600
+    local haveRate = ch.elapsed >= 10
+    for _, id in ipairs(ch.items) do
+        local gained = ch.gained[id] or 0
         local ah, vendor = AHPrice(id), VendorPrice(id)
+        local altN = 0
+        if S.countAlts then altN = (AltCounts(id)) end
         list[#list + 1] = {
             id = id,
+            alts = altN,
             name = (ItemName(id) or ""):lower(),
             have = CountOf(id),
             gained = gained,
@@ -755,32 +859,35 @@ local function BuildList()
 end
 
 local function HaveText(info)
-    local goal = db.goals[info.id]
+    local goal = ch.goals[info.id]
+    local alts = info.alts or 0
+    local altText = alts > 0 and ("|cff888888+" .. alts .. "|r") or ""
     if goal then
-        local c = info.have >= goal and "ff00ff00" or "ffffffff"
-        return ("|c%s%d/%d|r"):format(c, info.have, goal)
+        local c = (info.have + alts) >= goal and "ff00ff00" or "ffffffff"
+        return ("|c%s%d|r%s|c%s/%d|r"):format(c, info.have, altText, c, goal)
     end
-    return tostring(info.have)
+    return tostring(info.have) .. altText
 end
 
 local function Refresh()
-    if not db then return end
+    if not db or not ch then return end
     local view = S.view
     local compact = view == "compact"
     local adv = view == "advanced"
     local active = ACTIVE[view] or 3
     local list = BuildList()
     local n = #list
-    local hours = db.elapsed / 3600
-    local haveRate = db.elapsed >= 10
+    local hours = ch.elapsed / 3600
+    local haveRate = ch.elapsed >= 10
     local totAH, totVendor = 0, 0
 
     if not compact then
-        local anyGoal = false
+        local widest = 0
         for _, info in ipairs(list) do
-            if db.goals[info.id] then anyGoal = true break end
+            measureFS:SetText(HaveText(info))
+            widest = math.max(widest, measureFS:GetStringWidth())
         end
-        COLS[1][2] = anyGoal and 58 or 38
+        COLS[1][2] = math.max(38, math.ceil(widest) + 6)
         local w = math.max(MinWidth(), db.widths[view] or WIDTH[view])
         if math.abs(frame:GetWidth() - w) > 0.5 then frame:SetWidth(w) end
         PositionColumns(colHdr, active, nil)
@@ -788,7 +895,7 @@ local function Refresh()
 
     timeText:SetShown(S.timerEnabled)
     timerBtn:SetShown(S.timerEnabled)
-    timeText:SetText((running and "" or "|cff888888") .. Clock(db.elapsed))
+    timeText:SetText((running and "" or "|cff888888") .. Clock(ch.elapsed))
 
     local x = PAD + (S.timerEnabled and (timeText:GetStringWidth() + 10) or 0) -- compact cursor
 
@@ -955,7 +1062,7 @@ end
 ---------------------------------------------------------------------------
 local function Rebaseline()
     wipe(last)
-    for _, id in ipairs(db.items) do last[id] = CountOf(id) end
+    for _, id in ipairs(ch.items) do last[id] = CountOf(id) end
 end
 
 function Samlar_StartTimer() if not S.timerEnabled then return end running = true; Refresh() end
@@ -963,18 +1070,18 @@ function Samlar_PauseTimer() running = false; Refresh() end
 
 function Samlar_ResetSession()
     running = false
-    db.elapsed = 0
-    wipe(db.gained)
+    ch.elapsed = 0
+    wipe(ch.gained)
     Rebaseline()
     Refresh()
 end
 
 local function Scan()
-    for _, id in ipairs(db.items) do
+    for _, id in ipairs(ch.items) do
         local have = CountOf(id)
         local prev = last[id]
         if prev and have > prev then
-            db.gained[id] = (db.gained[id] or 0) + (have - prev)
+            ch.gained[id] = (ch.gained[id] or 0) + (have - prev)
             if S.timerEnabled and S.autoStart and not running then running = true end
         end
         last[id] = have
@@ -983,16 +1090,16 @@ end
 
 frame:SetScript("OnUpdate", function(_, dt)
     if not running then return end
-    db.elapsed = db.elapsed + dt
+    ch.elapsed = ch.elapsed + dt
     tickAcc = tickAcc + dt
     if tickAcc >= 1 then tickAcc = 0; Refresh() end
 end)
 
 function Samlar_Add(id)
     if IndexOf(id) then Print("Already tracking that item."); return end
-    if #db.items >= MAX_ITEMS then Print("Item limit reached (" .. MAX_ITEMS .. ")."); return end
-    table.insert(db.items, id)
-    db.ignored[id] = nil
+    if #ch.items >= MAX_ITEMS then Print("Item limit reached (" .. MAX_ITEMS .. ")."); return end
+    table.insert(ch.items, id)
+    ch.ignored[id] = nil
     last[id] = CountOf(id)
     if not db.shown then db.shown = true; frame:Show() end
     Refresh()
@@ -1001,15 +1108,15 @@ end
 function Samlar_Remove(id)
     local i = IndexOf(id)
     if not i then return end
-    table.remove(db.items, i)
-    db.goals[id], db.gained[id], last[id] = nil, nil, nil
-    db.ignored[id] = true -- don't let auto-track bring it straight back
+    table.remove(ch.items, i)
+    ch.goals[id], ch.gained[id], last[id] = nil, nil, nil
+    ch.ignored[id] = true -- don't let auto-track bring it straight back
     GameTooltip:Hide()
     Refresh()
 end
 
 function Samlar_ClearItems()
-    wipe(db.items); wipe(db.goals); wipe(db.gained); wipe(last)
+    wipe(ch.items); wipe(ch.goals); wipe(ch.gained); wipe(last)
     Refresh()
 end
 
@@ -1018,7 +1125,7 @@ local function GoalEditBox(dialog) return dialog.editBox or dialog.EditBox end
 local function ApplyGoal(id, text)
     if not id then return end
     local n = tonumber(text)
-    db.goals[id] = (n and n > 0) and math.floor(n) or nil   -- empty or 0 clears the goal
+    ch.goals[id] = (n and n > 0) and math.floor(n) or nil   -- empty or 0 clears the goal
     Refresh()
 end
 
@@ -1031,7 +1138,7 @@ StaticPopupDialogs["SAMLAR_GOAL"] = {
     OnShow = function(self, data)
         local eb = GoalEditBox(self)
         eb:SetNumeric(true)
-        eb:SetText(db.goals[data or self.data] or "")
+        eb:SetText(ch.goals[data or self.data] or "")
         eb:HighlightText()
         eb:SetFocus()
     end,
@@ -1066,20 +1173,20 @@ local function ApplyList(items, goals, merge)
     if not merge then
         local keep = {}
         for _, id in ipairs(items) do keep[id] = true end
-        for _, id in ipairs(db.items) do
+        for _, id in ipairs(ch.items) do
             if not keep[id] then
-                db.gained[id], db.goals[id], last[id] = nil, nil, nil
+                ch.gained[id], ch.goals[id], last[id] = nil, nil, nil
             end
         end
-        wipe(db.items)
+        wipe(ch.items)
     end
     for _, id in ipairs(items) do
-        if not IndexOf(id) and #db.items < MAX_ITEMS then
-            table.insert(db.items, id)
-            db.ignored[id] = nil
+        if not IndexOf(id) and #ch.items < MAX_ITEMS then
+            table.insert(ch.items, id)
+            ch.ignored[id] = nil
             last[id] = CountOf(id)
         end
-        if goals and goals[id] then db.goals[id] = goals[id] end
+        if goals and goals[id] then ch.goals[id] = goals[id] end
     end
     Refresh()
 end
@@ -1093,7 +1200,7 @@ local function OnLoot(text, guid)
     local link = text:match("|Hitem:.-|h.-|h")
     if not link then return end
     local id, _, _, _, _, classID = ItemInstant(link)
-    if not id or IndexOf(id) or db.ignored[id] or #db.items >= MAX_ITEMS then return end
+    if not id or IndexOf(id) or ch.ignored[id] or #ch.items >= MAX_ITEMS then return end
     -- "trade": only trade goods (class 7); "any": every looted item, grey junk included
     if S.autoFilter == "trade" and classID ~= 7 then return end
     -- minimum value per item: the higher of AH and vendor price (unknown = 0)
@@ -1269,9 +1376,9 @@ local function BuildPresets()
     local function SavePreset()
         local name = (nameBox:GetText() or ""):gsub("|", ""):gsub("^%s+", ""):gsub("%s+$", "")
         if name == "" then Status("Enter a preset name first", false) return end
-        if #db.items == 0 then Status("Nothing tracked - nothing to save", false) return end
+        if #ch.items == 0 then Status("Nothing tracked - nothing to save", false) return end
         local existed = db.presets[name] ~= nil
-        db.presets[name] = { items = CopyList(db.items), goals = CopyMap(db.goals) }
+        db.presets[name] = { items = CopyList(ch.items), goals = CopyMap(ch.goals) }
         nameBox:SetText(""); nameBox:ClearFocus()
         RefreshList()
         Status((existed and "Updated '" or "Saved '") .. name .. "'", true)
@@ -1296,8 +1403,8 @@ local function BuildPresets()
     local bRep = Btn(f, "Import: replace", 104); bRep:SetPoint("LEFT", bMrg, "RIGHT", 4, 0)
 
     bExp:SetScript("OnClick", function()
-        if #db.items == 0 then Status("Nothing tracked to export", false) return end
-        io:SetText(SerializeList(db.items, db.goals))
+        if #ch.items == 0 then Status("Nothing tracked to export", false) return end
+        io:SetText(SerializeList(ch.items, ch.goals))
         io:HighlightText(); io:SetFocus()
         Status("Exported - copy it with Ctrl+C", true)
     end)
@@ -1413,7 +1520,7 @@ mm:SetScript("OnLeave", function() GameTooltip:Hide() end)
 function BuildSettings()
     if settings then return settings end
     local f = CreateFrame("Frame", "SamlarSettings", UIParent, BT)
-    f:SetSize(280, 552)
+    f:SetSize(280, 578)
     local sp = db.settingsPoint
     if sp then f:SetPoint(sp[1], UIParent, sp[3], sp[4], sp[5]) else f:SetPoint("CENTER") end
     f:SetFrameStrata("DIALOG")
@@ -1533,6 +1640,7 @@ function BuildSettings()
     end)
     Check("Start timer on first farmed item", "autoStart")
     Check("Count bank / reagent bank too", "includeBank", function() Rebaseline(); Refresh() end)
+    Check("Count items on alts", "countAlts", function() Refresh() end)
     Check("Lock window position and size", "locked", ApplyAll)
     Check("Show minimap button", "showMinimap", function() Samlar_UpdateMinimap() end)
     Check("Auto-track items I loot", "autoTrack")
@@ -1626,7 +1734,7 @@ SlashCmdList.SAMLAR = function(msg)
         local id = ResolveItem(link)
         if id and IndexOf(id) and num then
             num = tonumber(num)
-            db.goals[id] = num > 0 and num or nil
+            ch.goals[id] = num > 0 and num or nil
             Refresh()
         else
             Print("Usage: /samlar goal <tracked item> <number>")
@@ -1693,6 +1801,24 @@ ev:SetScript("OnEvent", function(_, event, arg1, ...)
         MergeDefaults(db, defaults)
         S = db.s
 
+        local name, realm = UnitName("player"), GetRealmName()
+        local key = name .. "-" .. realm
+        ch = db.chars[key]
+        if not ch then
+            ch = {}
+            db.chars[key] = ch
+        end
+        if not db.migrated then
+            -- the old account-wide list, goals and session go to the first character that logs in
+            if db["items"] then
+                ch.items, ch.goals, ch.gained, ch.ignored, ch.elapsed = db["items"], db["goals"], db["gained"], db["ignored"], db["elapsed"]
+            end
+            db.migrated = true
+        end
+        db["items"], db["goals"], db["gained"], db["ignored"], db["elapsed"] = nil, nil, nil, nil, nil
+        MergeDefaults(ch, CHAR_DEFAULTS)
+        ch.name, ch.realm, ch.class = name, realm, select(2, UnitClass("player"))
+
         local p = db.point
         frame:ClearAllPoints()
         frame:SetPoint(p[1], UIParent, p[3], p[4], p[5])
@@ -1704,14 +1830,24 @@ ev:SetScript("OnEvent", function(_, event, arg1, ...)
         ev:RegisterEvent("PLAYER_ENTERING_WORLD")
         ev:RegisterEvent("CURSOR_CHANGED")
         ev:RegisterEvent("CHAT_MSG_LOOT")
-        if C_EventUtils and C_EventUtils.IsEventValid("PLAYERREAGENTBANKSLOTS_CHANGED") then
-            ev:RegisterEvent("PLAYERREAGENTBANKSLOTS_CHANGED")
+        -- events that may not exist on every client: register quietly
+        for _, e in ipairs({ "PLAYERREAGENTBANKSLOTS_CHANGED", "BANKFRAME_OPENED", "BANKFRAME_CLOSED",
+                             "PLAYER_INTERACTION_MANAGER_FRAME_SHOW", "PLAYER_INTERACTION_MANAGER_FRAME_HIDE" }) do
+            pcall(ev.RegisterEvent, ev, e)
         end
         ApplyAll()
         Samlar_UpdateMinimap()
     elseif event == "PLAYER_ENTERING_WORLD" then
         Rebaseline() -- items gained while logged out don't count as farmed
+        ScanInventory()
         Refresh()
+    elseif event == "BANKFRAME_OPENED" or event == "BANKFRAME_CLOSED"
+        or ((event == "PLAYER_INTERACTION_MANAGER_FRAME_SHOW" or event == "PLAYER_INTERACTION_MANAGER_FRAME_HIDE")
+            and Enum and Enum.PlayerInteractionType and arg1 == Enum.PlayerInteractionType.Banker) then
+        bankOpen = (event == "BANKFRAME_OPENED" or event == "PLAYER_INTERACTION_MANAGER_FRAME_SHOW")
+        if bankOpen then ScanInventory() end
+    elseif event == "PLAYER_INTERACTION_MANAGER_FRAME_SHOW" or event == "PLAYER_INTERACTION_MANAGER_FRAME_HIDE" then
+        -- some other interaction window: nothing to do
     elseif event == "CURSOR_CHANGED" then
         local kind = GetCursorInfo()
         dropHL:SetShown(kind == "item")
@@ -1724,6 +1860,7 @@ ev:SetScript("OnEvent", function(_, event, arg1, ...)
     elseif event == "GET_ITEM_INFO_RECEIVED" then
         Refresh()
     else -- bag/bank updates
+        ScanInventory()
         Scan()
         Refresh()
     end

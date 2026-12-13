@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.3.0 - 2026-12-13
+
+- Tracked items, goals and the session (timer and farmed counts) are now per character. Presets, settings and window position stay shared. Your existing list moves to the first character that logs in after the update.
+- Every character saves a snapshot of everything it carries (bags, and the bank after a bank visit).
+- New option: count items on alts. Counts show as `25+12`, where 12 is what your other characters hold, and `25+12/50` with a goal; hover the count for a per-character breakdown. Goals count your alts too.
+- The count column sizes itself to fit.
+
 ## 1.2.0 - 2026-12-13
 
 - Header buttons only show while the mouse is over the window.

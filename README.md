@@ -11,6 +11,8 @@ Built for and tested on **WoW: Forever**.
 - **Track anything.** Drag an item onto the drop slot, use `/samlar add <item link>`, or let
   auto-track pick up what you loot.
 - **Per item:** have, farmed this session, per hour. Optional goals (`have/goal`).
+- **Per character:** each character has its own tracked list, goals and session. Presets are shared.
+- **Alts:** every character saves what it carries. Turn on *Count items on alts* to see `25+12`, with the 12 being your other characters' items; hover the count for who holds what.
 - **Session timer** with start / pause / reset. Starts by itself on the first farmed item.
 - **Advanced view:** AH value and vendor value of what you farmed, plus totals and per-hour totals.
 - **Three views:** Simple, Advanced and a one-line Compact bar.
