@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.1.0 - 2026-12-13
+
+- Set a goal by clicking an item's count (0 clears it); count and goal turn green when reached.
+- The whole window accepts item drops: an overlay appears while you hold an item. The drop box only shows when nothing is tracked.
+- Resize grip (shows on hover, hidden when locked); narrower number columns.
+- Sort by have count.
+- Presets and import/export open as a flyout next to settings; settings remember their position.
+- Clear-all button in the header.
+- Fixed: settings and presets needed two clicks to open the first time.
+
 ## 1.0.0 - 2026-12-12
 
 Initial release.

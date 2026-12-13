@@ -2,7 +2,7 @@
 ## Title: Samlar
 ## Notes: Farm & item tracker - counts, session timer, items per hour, AH and vendor values, gold per hour.
 ## Author: Lanjelin
-## Version: 1.0.0
+## Version: @project-version@
 ## X-License: MIT
 ## X-Curse-Project-ID: 1869181
 ## SavedVariables: SamlarDB

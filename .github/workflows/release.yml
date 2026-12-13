@@ -1,5 +1,5 @@
 # Package and publish to CurseForge (and a GitHub release) when an annotated tag is pushed.
-#   git tag -a v1.0.1 -m "v1.0.1" && git push --tags
+#   git tag -s v1.1.0 -m "v1.1.0" && git push --tags
 name: Package and release
 
 on:
