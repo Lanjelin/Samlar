@@ -516,12 +516,16 @@ foot2:SetPoint("BOTTOMLEFT", PAD, PAD)
 
 -- resize grip (bottom-right corner): drag to change the width, double-click to reset.
 -- Height always follows the number of rows; extra width goes to the name column.
-local function MinWidth()
+local function ColsWidth()
     local sum = 0
     for i = 1, ACTIVE[S.view] or 3 do
         if not (COLS[i][1] == "rate" and not S.timerEnabled) then sum = sum + COLS[i][2] end
     end
-    return math.max(250, 2 * PAD + 14 + (ROW_H - 4) + 4 + 60 + sum)
+    return sum
+end
+
+local function MinWidth()
+    return math.max(250, 2 * PAD + 14 + (ROW_H - 4) + 4 + 60 + ColsWidth())
 end
 
 local grip = CreateFrame("Button", nil, frame)
@@ -634,9 +638,8 @@ local function GetRow(i)
     row.x:SetScript("OnClick", function() Samlar_Remove(row.itemID) end)
     row.x:SetScript("OnLeave", function() if not row:IsMouseOver() then row.x:Hide() end end)
 
-    row:SetScript("OnEnter", function(self)
-        if S.view ~= "compact" then self.x:Show() end
-        GameTooltip:SetOwner(self, "ANCHOR_LEFT")
+    local function ShowTip(self, owner)
+        GameTooltip:SetOwner(owner, "ANCHOR_LEFT")
         if GameTooltip.SetItemByID then GameTooltip:SetItemByID(self.itemID)
         else GameTooltip:SetHyperlink("item:" .. self.itemID) end
         local info = self.info
@@ -656,6 +659,12 @@ local function GetRow(i)
         end
         GameTooltip:AddLine("Right-click: stop tracking", 0.6, 0.6, 0.6)
         GameTooltip:Show()
+    end
+
+    -- The row itself only shows the item tooltip in the compact bar (where the icon is the row).
+    -- In the other views the tooltip comes from the icon + name zone below.
+    row:SetScript("OnEnter", function(self)
+        if S.view == "compact" then ShowTip(self, self) else self.x:Show() end
     end)
     row:SetScript("OnLeave", function(self)
         GameTooltip:Hide()
@@ -687,6 +696,26 @@ local function GetRow(i)
     hb:SetScript("OnDragStart", BeginMove)
     hb:SetScript("OnDragStop", EndMove)
     row.haveBtn = hb
+
+    -- hover zone: icon and name only -> item tooltip (the numbers stay tooltip-free)
+    local tz = CreateFrame("Button", nil, row)
+    tz:SetPoint("TOPLEFT", row, "TOPLEFT", 14, 0)
+    tz:RegisterForClicks("RightButtonUp")
+    tz:RegisterForDrag("LeftButton")
+    tz:SetScript("OnEnter", function() row.x:Show(); ShowTip(row, tz) end)
+    tz:SetScript("OnLeave", function()
+        GameTooltip:Hide()
+        if not row:IsMouseOver() then row.x:Hide() end
+    end)
+    tz:SetScript("OnClick", function()
+        if GetCursorInfo() == "item" then AddFromCursor() return end
+        if JustDropped() then return end
+        Samlar_Remove(row.itemID)
+    end)
+    tz:SetScript("OnReceiveDrag", function() AddFromCursor() end)
+    tz:SetScript("OnDragStart", BeginMove)
+    tz:SetScript("OnDragStop", EndMove)
+    row.tipZone = tz
 
     rows[i] = row
     return row
@@ -787,6 +816,7 @@ local function Refresh()
             row.name:Hide()
             row.x:Hide()
             row.haveBtn:Hide()
+            row.tipZone:Hide()
             for _, col in ipairs(COLS) do row.c[col[1]]:Hide() end
             row.icon:SetPoint("LEFT", row, "LEFT", 0, 0)
             local fs = row.c.have
@@ -809,6 +839,10 @@ local function Refresh()
             row.c.have:SetJustifyH("RIGHT")
             PositionColumns(row, active, row.name)
             row.haveBtn:Show()
+            row.tipZone:ClearAllPoints()
+            row.tipZone:SetPoint("TOPLEFT", row, "TOPLEFT", 14, 0)
+            row.tipZone:SetPoint("BOTTOMRIGHT", row, "BOTTOMRIGHT", -(ColsWidth() + 4), 0)
+            row.tipZone:Show()
             row.name:SetText(ColoredName(info.id))
 
             row.c.have:SetText(HaveText(info))
