@@ -248,10 +248,150 @@ timerBtn:SetScript("OnEnter", function(self)
 end)
 timerBtn:SetScript("OnLeave", function() GameTooltip:Hide() end)
 
+-- Header icons are drawn from plain colour textures, 11x11 pixels, so they look the same on every client
+-- (the stock images differ or are missing, e.g. the TimeManager play/pause).
+local ICON_ROWS = {
+    play = {
+        "..#........",
+        "..##.......",
+        "..###......",
+        "..#####....",
+        "..######...",
+        "..########.",
+        "..######...",
+        "..#####....",
+        "..###......",
+        "..##.......",
+        "..#........",
+    },
+    pause = {
+        "..###.###..",
+        "..###.###..",
+        "..###.###..",
+        "..###.###..",
+        "..###.###..",
+        "..###.###..",
+        "..###.###..",
+        "..###.###..",
+        "..###.###..",
+        "..###.###..",
+        "..###.###..",
+    },
+    plus = {
+        "...........",
+        "....###....",
+        "....###....",
+        "....###....",
+        ".#########.",
+        ".#########.",
+        ".#########.",
+        "....###....",
+        "....###....",
+        "....###....",
+        "...........",
+    },
+    minus = {
+        "...........",
+        "...........",
+        "...........",
+        "...........",
+        ".#########.",
+        ".#########.",
+        ".#########.",
+        "...........",
+        "...........",
+        "...........",
+        "...........",
+    },
+    close = {
+        "##.......##",
+        "###.....###",
+        ".###...###.",
+        "..###.###..",
+        "...#####...",
+        "....###....",
+        "...#####...",
+        "..###.###..",
+        ".###...###.",
+        "###.....###",
+        "##.......##",
+    },
+    trash = {
+        "....###....",
+        "....#.#....",
+        ".#########.",
+        ".#########.",
+        "..#######..",
+        "..#.#.#.#..",
+        "..#.#.#.#..",
+        "..#.#.#.#..",
+        "..#.#.#.#..",
+        "..#.#.#.#..",
+        "..#######..",
+    },
+    gear = {
+        "....###....",
+        ".#..###..#.",
+        "..#######..",
+        "..##...##..",
+        "###.....###",
+        "###.....###",
+        "###.....###",
+        "..##...##..",
+        "..#######..",
+        ".#..###..#.",
+        "....###....",
+    },
+    reset = {
+        "...........",
+        "...####.###",
+        "..##....##.",
+        ".##......#.",
+        ".#.......#.",
+        ".#.......#.",
+        ".#.......#.",
+        ".##.....##.",
+        "..##...##..",
+        "...#####...",
+        "...........",
+    },
+}
+
+local function DrawIcon(btn, name)
+    local list = {}
+    local rows = ICON_ROWS[name]
+    for y, row in ipairs(rows) do
+        local x = 1
+        while x <= #row do
+            if row:sub(x, x) == "#" then
+                local e = x
+                while e < #row and row:sub(e + 1, e + 1) == "#" do e = e + 1 end
+                local t = btn:CreateTexture(nil, "ARTWORK")
+                t:SetColorTexture(1, 0.82, 0, 1)
+                t:SetSize(e - x + 1, 1)
+                t:SetPoint("TOPLEFT", btn, "TOPLEFT", 2 + (x - 1), -(2 + (y - 1)))
+                list[#list + 1] = t
+                x = e + 1
+            else
+                x = x + 1
+            end
+        end
+    end
+    btn.icons = btn.icons or {}
+    btn.icons[name] = list
+    return list
+end
+
+local function ShowIcon(btn, name)
+    for n, list in pairs(btn.icons) do
+        for _, t in ipairs(list) do t:SetShown(n == name) end
+    end
+end
+
 local function IconButton(tex, tip, onclick)
     local b = CreateFrame("Button", nil, frame)
     b:SetSize(15, 15)
-    b:SetNormalTexture(tex)
+    if tex then b:SetNormalTexture(tex) end -- drawn icons (play/pause) pass nil
     b:SetHighlightTexture("Interface\\Buttons\\ButtonHilight-Square", "ADD")
     b:SetScript("OnClick", onclick)
     b:SetScript("OnEnter", function(self)
@@ -263,37 +403,48 @@ local function IconButton(tex, tip, onclick)
     return b
 end
 
-local close = CreateFrame("Button", nil, frame, "UIPanelCloseButton")
-close:SetPoint("TOPRIGHT", 2, 2)
-close:SetScale(0.7)
-close:SetScript("OnClick", function() db.shown = false; frame:Hide() end)
+local close = IconButton(nil, "Close", function() db.shown = false; frame:Hide() end)
+close:SetPoint("TOPRIGHT", -5, -5)
+DrawIcon(close, "close")
 
 local gearBtn, viewBtn, resetBtn, playBtn, trashBtn
 local function ApplyAll() end -- forward declaration, assigned below
 
-gearBtn = IconButton("Interface\\Buttons\\UI-OptionsButton", "Settings", function() Samlar_ToggleSettings() end)
+gearBtn = IconButton(nil, "Settings", function() Samlar_ToggleSettings() end)
+DrawIcon(gearBtn, "gear")
 
-viewBtn = IconButton("Interface\\Buttons\\UI-PlusButton-Up", function()
+viewBtn = IconButton(nil, function()
     return "Switch to " .. NEXT_VIEW[S.view] .. " view"
 end, function()
     S.view = NEXT_VIEW[S.view]
     ApplyAll()
 end)
+DrawIcon(viewBtn, "plus")
+DrawIcon(viewBtn, "minus")
+function viewBtn:SetMode(advanced) ShowIcon(self, advanced and "minus" or "plus") end
+viewBtn:SetMode(false)
 
-resetBtn = IconButton("Interface\\TimeManager\\ResetButton", "Reset timer and farmed counts", function()
+resetBtn = IconButton(nil, "Reset timer and farmed counts", function()
     Samlar_ResetSession()
 end)
+DrawIcon(resetBtn, "reset")
 
-playBtn = IconButton("Interface\\TimeManager\\PlayButton", function()
+playBtn = IconButton(nil, function()
     return running and "Pause timer" or "Start timer"
 end, function()
     if running then Samlar_PauseTimer() else Samlar_StartTimer() end
 end)
 
-trashBtn = IconButton("Interface\\Buttons\\UI-GroupLoot-Pass-Up", "Clear all tracked items", function()
+DrawIcon(playBtn, "play")
+DrawIcon(playBtn, "pause")
+function playBtn:SetRunning(on) ShowIcon(self, on and "pause" or "play") end
+playBtn:SetRunning(false)
+
+trashBtn = IconButton(nil, "Clear all tracked items", function()
     if #db.items == 0 then return end
     StaticPopup_Show("SAMLAR_CLEAR", #db.items)
 end)
+DrawIcon(trashBtn, "trash")
 
 -- column header row
 local colHdr = CreateFrame("Frame", nil, frame)
@@ -409,12 +560,16 @@ end)
 grip:SetScript("OnLeave", function() GameTooltip:Hide() end)
 
 -- show the grip only while the mouse is over the window (or while dragging it)
+local hoverButtons = { close, gearBtn, viewBtn, resetBtn, playBtn, trashBtn }
 local hover, hoverAcc = CreateFrame("Frame", nil, frame), 0
 hover:SetScript("OnUpdate", function(_, dt)
     hoverAcc = hoverAcc + dt
     if hoverAcc < 0.08 then return end
     hoverAcc = 0
-    grip:SetAlpha((grip.sizing or frame:IsMouseOver()) and 1 or 0)
+    local on = (grip.sizing or frame:IsMouseOver()) and 1 or 0
+    grip:SetAlpha(on)
+    -- header buttons share the same rule: invisible until the mouse is over the window
+    for _, b in ipairs(hoverButtons) do b:SetAlpha(on) end
 end)
 
 ---------------------------------------------------------------------------
@@ -688,8 +843,7 @@ local function Refresh()
         frame:SetHeight(HEADER_H + COLH + n * ROW_H + (n == 0 and ROW_H + 4 or 0) + (adv and FOOT_H or 0) + PAD + 6)
     end
 
-    playBtn:SetNormalTexture(running and "Interface\\TimeManager\\PauseButton"
-        or "Interface\\TimeManager\\PlayButton")
+    playBtn:SetRunning(running)
 end
 Samlar_Refresh = Refresh
 
@@ -753,8 +907,7 @@ function ApplyAll()
         trashBtn:ClearAllPoints()
         trashBtn:SetPoint("RIGHT", playBtn, "LEFT", -3, 0)
     end
-    viewBtn:SetNormalTexture(S.view == "advanced" and "Interface\\Buttons\\UI-MinusButton-Up"
-        or "Interface\\Buttons\\UI-PlusButton-Up")
+    viewBtn:SetMode(S.view == "advanced")
 
     PositionColumns(colHdr, ACTIVE[S.view] or 3, nil)
     ApplyStyle()
