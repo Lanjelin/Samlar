@@ -10,6 +10,7 @@ local running = false
 local tickAcc = 0
 
 local ROW_H, HEADER_H, COLH, FOOT_H, PAD = 20, 24, 12, 30, 8
+local function TopOff() return HEADER_H + (S and S.hideText and 0 or COLH) end -- space above the first row
 local COMPACT_H = 28
 local MAX_ITEMS = 100
 
@@ -41,6 +42,8 @@ local defaults = {
         priceSource = "auto",   -- auto | auctionator | tsm | none
         sort = "none",          -- none | name | vendor | ah | farmed
         autoStart = true,
+        hideText = false,       -- hide the title and the column headings
+        timerEnabled = true,    -- false: no timer, no timer buttons, no per-hour numbers
         includeBank = false,
         locked = false,
         scale = 1.0,
@@ -515,7 +518,9 @@ foot2:SetPoint("BOTTOMLEFT", PAD, PAD)
 -- Height always follows the number of rows; extra width goes to the name column.
 local function MinWidth()
     local sum = 0
-    for i = 1, ACTIVE[S.view] or 3 do sum = sum + COLS[i][2] end
+    for i = 1, ACTIVE[S.view] or 3 do
+        if not (COLS[i][1] == "rate" and not S.timerEnabled) then sum = sum + COLS[i][2] end
+    end
     return math.max(250, 2 * PAD + 14 + (ROW_H - 4) + 4 + 60 + sum)
 end
 
@@ -579,7 +584,7 @@ local function PositionColumns(holder, active, nameFS)
     local off = 0
     for i = #COLS, 1, -1 do
         local fs = holder.c[COLS[i][1]]
-        if i <= active then
+        if i <= active and not (COLS[i][1] == "rate" and not S.timerEnabled) then
             fs:ClearAllPoints()
             fs:SetPoint("RIGHT", holder, "RIGHT", off, 0)
             fs:SetWidth(COLS[i][2])
@@ -639,7 +644,9 @@ local function GetRow(i)
             GameTooltip:AddLine(" ")
             GameTooltip:AddDoubleLine("Have", tostring(info.have), 1, 1, 1, 1, 1, 1)
             GameTooltip:AddDoubleLine("Farmed", tostring(info.gained), 1, 1, 1, 0, 1, 0)
-            GameTooltip:AddDoubleLine("Per hour", Short(info.rate), 1, 1, 1, 1, 1, 1)
+            if S.timerEnabled then
+                GameTooltip:AddDoubleLine("Per hour", Short(info.rate), 1, 1, 1, 1, 1, 1)
+            end
             GameTooltip:AddDoubleLine("AH (farmed)", Money(info.ahTotal > 0 and info.ahTotal or nil), 1, 1, 1)
             GameTooltip:AddDoubleLine("Vendor (farmed)", Money(info.vTotal > 0 and info.vTotal or nil), 1, 1, 1)
         end
@@ -763,9 +770,11 @@ local function Refresh()
         PositionColumns(colHdr, active, nil)
     end
 
+    timeText:SetShown(S.timerEnabled)
+    timerBtn:SetShown(S.timerEnabled)
     timeText:SetText((running and "" or "|cff888888") .. Clock(db.elapsed))
 
-    local x = PAD + timeText:GetStringWidth() + 10 -- compact cursor
+    local x = PAD + (S.timerEnabled and (timeText:GetStringWidth() + 10) or 0) -- compact cursor
 
     for i, info in ipairs(list) do
         local row = GetRow(i)
@@ -792,7 +801,7 @@ local function Refresh()
             row:SetPoint("LEFT", frame, "LEFT", x, 0)
             x = x + w + 8
         else
-            local y = -(HEADER_H + COLH + (i - 1) * ROW_H)
+            local y = -(TopOff() + (i - 1) * ROW_H)
             row:SetPoint("TOPLEFT", frame, "TOPLEFT", PAD, y)
             row:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -PAD, y)
             row.icon:SetPoint("LEFT", row, "LEFT", 14, 0)
@@ -826,7 +835,7 @@ local function Refresh()
         foot1:Hide(); foot2:Hide()
         frame:SetSize(x + 6 + 15 + PAD, COMPACT_H)
     else
-        local dy = -(HEADER_H + COLH + n * ROW_H + 2)
+        local dy = -(TopOff() + n * ROW_H + 2)
         drop:SetHeight(ROW_H)
         drop:SetPoint("TOPLEFT", frame, "TOPLEFT", PAD, dy)
         drop:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -PAD, dy)
@@ -837,10 +846,12 @@ local function Refresh()
         if adv then
             local ahPerHr = haveRate and totAH / hours or 0
             local vPerHr = haveRate and totVendor / hours or 0
-            foot1:SetText("Total AH: " .. Money(totAH) .. "  |cff888888(" .. Money(ahPerHr) .. "/hr)|r")
-            foot2:SetText("Total vendor: " .. Money(totVendor) .. "  |cff888888(" .. Money(vPerHr) .. "/hr)|r")
+            local hrA = S.timerEnabled and ("  |cff888888(" .. Money(ahPerHr) .. "/hr)|r") or ""
+            local hrV = S.timerEnabled and ("  |cff888888(" .. Money(vPerHr) .. "/hr)|r") or ""
+            foot1:SetText("Total AH: " .. Money(totAH) .. hrA)
+            foot2:SetText("Total vendor: " .. Money(totVendor) .. hrV)
         end
-        frame:SetHeight(HEADER_H + COLH + n * ROW_H + (n == 0 and ROW_H + 4 or 0) + (adv and FOOT_H or 0) + PAD + 6)
+        frame:SetHeight(TopOff() + n * ROW_H + (n == 0 and ROW_H + 4 or 0) + (adv and FOOT_H or 0) + PAD + 6)
     end
 
     playBtn:SetRunning(running)
@@ -881,14 +892,14 @@ function ApplyAll()
     local compact = S.view == "compact"
     frame:SetScale(S.scale or 1)
 
-    title:SetShown(not compact)
+    title:SetShown(not compact and not S.hideText)
     close:SetShown(not compact)
     gearBtn:SetShown(not compact)
-    resetBtn:SetShown(not compact)
-    playBtn:SetShown(not compact)
+    resetBtn:SetShown(not compact and S.timerEnabled)
+    playBtn:SetShown(not compact and S.timerEnabled)
     trashBtn:SetShown(not compact)
     grip:SetShown(not compact and not S.locked) -- locking hides the grip too
-    colHdr:SetShown(not compact)
+    colHdr:SetShown(not compact and not S.hideText)
 
     timeText:ClearAllPoints()
     viewBtn:ClearAllPoints()
@@ -896,7 +907,11 @@ function ApplyAll()
         timeText:SetPoint("LEFT", frame, "LEFT", PAD, 0)
         viewBtn:SetPoint("RIGHT", frame, "RIGHT", -PAD, 0)
     else
-        timeText:SetPoint("LEFT", title, "RIGHT", 8, 0)
+        if S.hideText then
+            timeText:SetPoint("TOPLEFT", frame, "TOPLEFT", PAD, -7)
+        else
+            timeText:SetPoint("LEFT", title, "RIGHT", 8, 0)
+        end
         gearBtn:ClearAllPoints()
         gearBtn:SetPoint("RIGHT", close, "LEFT", -2, 0)
         viewBtn:SetPoint("RIGHT", gearBtn, "LEFT", -3, 0)
@@ -905,7 +920,8 @@ function ApplyAll()
         playBtn:ClearAllPoints()
         playBtn:SetPoint("RIGHT", resetBtn, "LEFT", -3, 0)
         trashBtn:ClearAllPoints()
-        trashBtn:SetPoint("RIGHT", playBtn, "LEFT", -3, 0)
+        -- with the timer off, play/reset are gone and the clear button takes their place
+        trashBtn:SetPoint("RIGHT", S.timerEnabled and playBtn or viewBtn, "LEFT", -3, 0)
     end
     viewBtn:SetMode(S.view == "advanced")
 
@@ -922,7 +938,7 @@ local function Rebaseline()
     for _, id in ipairs(db.items) do last[id] = CountOf(id) end
 end
 
-function Samlar_StartTimer() running = true; Refresh() end
+function Samlar_StartTimer() if not S.timerEnabled then return end running = true; Refresh() end
 function Samlar_PauseTimer() running = false; Refresh() end
 
 function Samlar_ResetSession()
@@ -939,7 +955,7 @@ local function Scan()
         local prev = last[id]
         if prev and have > prev then
             db.gained[id] = (db.gained[id] or 0) + (have - prev)
-            if S.autoStart and not running then running = true end
+            if S.timerEnabled and S.autoStart and not running then running = true end
         end
         last[id] = have
     end
@@ -1376,7 +1392,7 @@ mm:SetScript("OnLeave", function() GameTooltip:Hide() end)
 function BuildSettings()
     if settings then return settings end
     local f = CreateFrame("Frame", "SamlarSettings", UIParent, BT)
-    f:SetSize(280, 500)
+    f:SetSize(280, 552)
     local sp = db.settingsPoint
     if sp then f:SetPoint(sp[1], UIParent, sp[3], sp[4], sp[5]) else f:SetPoint("CENTER") end
     f:SetFrameStrata("DIALOG")
@@ -1489,6 +1505,11 @@ function BuildSettings()
         f.updaters[#f.updaters + 1] = function() c:SetChecked(S[key]) end
     end
 
+    Check("Hide title and headings", "hideText", ApplyAll)
+    Check("Timer and per-hour stats", "timerEnabled", function()
+        if not S.timerEnabled then running = false end
+        ApplyAll()
+    end)
     Check("Start timer on first farmed item", "autoStart")
     Check("Count bank / reagent bank too", "includeBank", function() Rebaseline(); Refresh() end)
     Check("Lock window position and size", "locked", ApplyAll)
