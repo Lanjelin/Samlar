@@ -464,6 +464,9 @@ local function GetRow(i)
             GameTooltip:AddDoubleLine("Vendor (farmed)", Money(info.vTotal > 0 and info.vTotal or nil), 1, 1, 1)
         end
         GameTooltip:AddLine(" ")
+        if S.view ~= "compact" then
+            GameTooltip:AddLine("Click the count: set a goal", 0.6, 0.6, 0.6)
+        end
         GameTooltip:AddLine("Right-click: stop tracking", 0.6, 0.6, 0.6)
         GameTooltip:Show()
     end)
@@ -475,6 +478,25 @@ local function GetRow(i)
     row:SetScript("OnReceiveDrag", AddFromCursor)
     row:SetScript("OnDragStart", BeginMove)
     row:SetScript("OnDragStop", EndMove)
+
+    -- click the count to set a goal (left-click), right-click still removes the item
+    local hb = CreateFrame("Button", nil, row)
+    hb:SetPoint("TOPLEFT", row.c.have, "TOPLEFT", -2, 2)
+    hb:SetPoint("BOTTOMRIGHT", row.c.have, "BOTTOMRIGHT", 2, -2)
+    hb:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+    hb:RegisterForDrag("LeftButton")
+    hb:SetScript("OnClick", function(_, button)
+        if button == "RightButton" then
+            Samlar_Remove(row.itemID)
+        else
+            StaticPopup_Show("SAMLAR_GOAL", ItemName(row.itemID) or ("item " .. row.itemID), nil, row.itemID)
+        end
+    end)
+    hb:SetScript("OnEnter", function() row:GetScript("OnEnter")(row) end)
+    hb:SetScript("OnLeave", function() row:GetScript("OnLeave")(row) end)
+    hb:SetScript("OnDragStart", BeginMove)
+    hb:SetScript("OnDragStop", EndMove)
+    row.haveBtn = hb
 
     rows[i] = row
     return row
@@ -529,7 +551,8 @@ end
 local function HaveText(info)
     local goal = db.goals[info.id]
     if goal then
-        return ("|c%s%d|r/%d"):format(info.have >= goal and "ff00ff00" or "ffffffff", info.have, goal)
+        local c = info.have >= goal and "ff00ff00" or "ffffffff"
+        return ("|c%s%d/%d|r"):format(c, info.have, goal)
     end
     return tostring(info.have)
 end
@@ -571,6 +594,7 @@ local function Refresh()
         if compact then
             row.name:Hide()
             row.x:Hide()
+            row.haveBtn:Hide()
             for _, col in ipairs(COLS) do row.c[col[1]]:Hide() end
             row.icon:SetPoint("LEFT", row, "LEFT", 0, 0)
             local fs = row.c.have
@@ -592,6 +616,7 @@ local function Refresh()
             row.name:Show()
             row.c.have:SetJustifyH("RIGHT")
             PositionColumns(row, active, row.name)
+            row.haveBtn:Show()
             row.name:SetText(ColoredName(info.id))
 
             row.c.have:SetText(HaveText(info))
@@ -769,6 +794,43 @@ function Samlar_ClearItems()
     wipe(db.items); wipe(db.goals); wipe(db.gained); wipe(last)
     Refresh()
 end
+
+local function GoalEditBox(dialog) return dialog.editBox or dialog.EditBox end
+
+local function ApplyGoal(id, text)
+    if not id then return end
+    local n = tonumber(text)
+    db.goals[id] = (n and n > 0) and math.floor(n) or nil   -- empty or 0 clears the goal
+    Refresh()
+end
+
+StaticPopupDialogs["SAMLAR_GOAL"] = {
+    text = "Goal for %s",
+    button1 = ACCEPT,
+    button2 = CANCEL,
+    hasEditBox = true,
+    maxLetters = 7,
+    OnShow = function(self, data)
+        local eb = GoalEditBox(self)
+        eb:SetNumeric(true)
+        eb:SetText(db.goals[data or self.data] or "")
+        eb:HighlightText()
+        eb:SetFocus()
+    end,
+    OnAccept = function(self, data)
+        ApplyGoal(data or self.data, GoalEditBox(self):GetText())
+    end,
+    EditBoxOnEnterPressed = function(eb)
+        local dialog = eb:GetParent()
+        ApplyGoal(dialog.data, eb:GetText())
+        dialog:Hide()
+    end,
+    EditBoxOnEscapePressed = function(eb) eb:GetParent():Hide() end,
+    timeout = 0,
+    whileDead = true,
+    hideOnEscape = true,
+    preferredIndex = 3,
+}
 
 StaticPopupDialogs["SAMLAR_CLEAR"] = {
     text = "Samlar: stop tracking all %s items?",
