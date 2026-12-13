@@ -7,7 +7,7 @@
 - Resize grip (shows on hover, hidden when locked); narrower number columns.
 - Sort by have count.
 - Presets and import/export open as a flyout next to settings; settings remember their position.
-- Clear-all button in the header.
+- Clear-all button in the header; the row "x" is gone, right-click removes an item.
 - Fixed: settings and presets needed two clicks to open the first time.
 
 ## 1.0.0 - 2026-12-12

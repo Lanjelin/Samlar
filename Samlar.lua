@@ -629,15 +629,6 @@ local function GetRow(i)
         row.c[col[1]] = fs
     end
 
-    row.x = CreateFrame("Button", nil, row)
-    row.x:SetSize(12, 12)
-    row.x:SetPoint("LEFT", 0, 0)
-    row.x:SetNormalFontObject("GameFontRedSmall")
-    row.x:SetText("x")
-    row.x:Hide()
-    row.x:SetScript("OnClick", function() Samlar_Remove(row.itemID) end)
-    row.x:SetScript("OnLeave", function() if not row:IsMouseOver() then row.x:Hide() end end)
-
     local function ShowTip(self, owner)
         GameTooltip:SetOwner(owner, "ANCHOR_LEFT")
         if GameTooltip.SetItemByID then GameTooltip:SetItemByID(self.itemID)
@@ -664,11 +655,10 @@ local function GetRow(i)
     -- The row itself only shows the item tooltip in the compact bar (where the icon is the row).
     -- In the other views the tooltip comes from the icon + name zone below.
     row:SetScript("OnEnter", function(self)
-        if S.view == "compact" then ShowTip(self, self) else self.x:Show() end
+        if S.view == "compact" then ShowTip(self, self) end
     end)
     row:SetScript("OnLeave", function(self)
         GameTooltip:Hide()
-        if not self.x:IsMouseOver() then self.x:Hide() end
     end)
     row:SetScript("OnClick", function(self) Samlar_Remove(self.itemID) end)
     row:SetScript("OnReceiveDrag", AddFromCursor)
@@ -702,11 +692,8 @@ local function GetRow(i)
     tz:SetPoint("TOPLEFT", row, "TOPLEFT", 14, 0)
     tz:RegisterForClicks("RightButtonUp")
     tz:RegisterForDrag("LeftButton")
-    tz:SetScript("OnEnter", function() row.x:Show(); ShowTip(row, tz) end)
-    tz:SetScript("OnLeave", function()
-        GameTooltip:Hide()
-        if not row:IsMouseOver() then row.x:Hide() end
-    end)
+    tz:SetScript("OnEnter", function() ShowTip(row, tz) end)
+    tz:SetScript("OnLeave", function() GameTooltip:Hide() end)
     tz:SetScript("OnClick", function()
         if GetCursorInfo() == "item" then AddFromCursor() return end
         if JustDropped() then return end
@@ -814,7 +801,6 @@ local function Refresh()
 
         if compact then
             row.name:Hide()
-            row.x:Hide()
             row.haveBtn:Hide()
             row.tipZone:Hide()
             for _, col in ipairs(COLS) do row.c[col[1]]:Hide() end
@@ -1272,6 +1258,7 @@ local function BuildPresets()
             end
         end)
         del:SetScript("OnClick", function()
+            if not r.name then return end
             db.presets[r.name] = nil
             RefreshList()
             Status("Deleted preset", true)
@@ -1487,7 +1474,7 @@ function BuildSettings()
     -- opacity
     local ol = f:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
     ol:SetPoint("TOPLEFT", 20, y - 4)
-    local function opacityText() ol:SetText(("Background opacity: %d%%"):format(S.alpha * 100 + 0.5)) end
+    local function opacityText() ol:SetText(("Background opacity: %d%%"):format(math.floor(S.alpha * 100 + 0.5))) end
     local function step(d)
         S.alpha = math.max(0, math.min(1, math.floor(S.alpha * 20 + 0.5) / 20 + d))
         opacityText(); ApplyAll()
@@ -1516,7 +1503,7 @@ function BuildSettings()
     track:SetHeight(4)
     track:SetPoint("LEFT"); track:SetPoint("RIGHT")
     sl:SetThumbTexture("Interface\\Buttons\\UI-SliderBar-Button-Horizontal")
-    local function scaleText() sl_label:SetText(("Window scale: %d%%"):format((S.scale or 1) * 100 + 0.5)) end
+    local function scaleText() sl_label:SetText(("Window scale: %d%%"):format(math.floor((S.scale or 1) * 100 + 0.5))) end
     sl:SetScript("OnValueChanged", function(_, v)
         v = math.floor(v * 20 + 0.5) / 20
         if S.scale ~= v then S.scale = v; ApplyAll() end
