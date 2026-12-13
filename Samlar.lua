@@ -224,13 +224,17 @@ title:SetText("Samlar")
 local timeText = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
 
 -- timer is also a button: click = start/pause, shift-click = reset (works in compact mode too)
+local AddFromCursor, JustDropped, lastDrop -- defined with the drop slot further down
 local timerBtn = CreateFrame("Button", nil, frame)
 timerBtn:SetPoint("TOPLEFT", timeText, "TOPLEFT", -3, 3)
 timerBtn:SetPoint("BOTTOMRIGHT", timeText, "BOTTOMRIGHT", 3, -3)
 timerBtn:RegisterForDrag("LeftButton")
 timerBtn:SetScript("OnDragStart", BeginMove)
 timerBtn:SetScript("OnDragStop", EndMove)
+timerBtn:SetScript("OnReceiveDrag", function() AddFromCursor() end)
 timerBtn:SetScript("OnClick", function()
+    if GetCursorInfo() == "item" then AddFromCursor() return end
+    if JustDropped() then return end
     if IsShiftKeyDown() then Samlar_ResetSession()
     elseif running then Samlar_PauseTimer()
     else Samlar_StartTimer() end
@@ -316,19 +320,39 @@ drop.text = drop:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
 drop.text:SetPoint("CENTER")
 drop.text:SetText("+ drop item to track")
 
-local function AddFromCursor()
+lastDrop = 0
+function AddFromCursor()
     local kind, id = GetCursorInfo()
     if kind == "item" then
+        lastDrop = GetTime()
         ClearCursor()
         Samlar_Add(id)
     end
 end
+function JustDropped() return GetTime() - lastDrop < 0.3 end
 drop:RegisterForDrag("LeftButton")
 drop:SetScript("OnReceiveDrag", AddFromCursor)
 drop:SetScript("OnClick", AddFromCursor)
 drop:SetScript("OnEnter", function(self) self:SetBackdropBorderColor(1, 0.82, 0, 1) end)
 drop:SetScript("OnLeave", function(self) self:SetBackdropBorderColor(0.5, 0.5, 0.5, 0.5) end)
 frame:SetScript("OnReceiveDrag", AddFromCursor)
+
+-- soft gold wash over the whole window while an item is on the cursor: the whole window accepts drops
+-- It is a click-through-free button over everything, shown only while an item is held, so a drop
+-- anywhere on the window lands here and no row, icon or button can swallow it.
+local dropHL = CreateFrame("Button", nil, frame)
+dropHL:SetAllPoints(frame)
+dropHL:SetFrameLevel(frame:GetFrameLevel() + 100)
+dropHL:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+dropHL.tint = dropHL:CreateTexture(nil, "BACKGROUND")
+dropHL.tint:SetAllPoints()
+dropHL.tint:SetColorTexture(1, 0.82, 0, 0.14)
+dropHL.label = dropHL:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+dropHL.label:SetPoint("CENTER")
+dropHL.label:SetText("Drop to track")
+dropHL:SetScript("OnReceiveDrag", function(self) AddFromCursor(); self:Hide() end)
+dropHL:SetScript("OnClick", function(self) AddFromCursor(); self:Hide() end)
+dropHL:Hide()
 
 -- footer (advanced view)
 local foot1 = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
@@ -350,6 +374,7 @@ grip:SetPoint("BOTTOMRIGHT", -2, 2)
 grip:SetNormalTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Up")
 grip:SetPushedTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Down")
 grip:SetHighlightTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Highlight")
+grip:SetScript("OnReceiveDrag", function() AddFromCursor() end)
 grip:SetAlpha(0) -- only visible while hovering the window (see watcher below)
 grip:SetScript("OnMouseDown", function(self)
     if S.locked then return end
@@ -485,7 +510,10 @@ local function GetRow(i)
     hb:SetPoint("BOTTOMRIGHT", row.c.have, "BOTTOMRIGHT", 2, -2)
     hb:RegisterForClicks("LeftButtonUp", "RightButtonUp")
     hb:RegisterForDrag("LeftButton")
+    hb:SetScript("OnReceiveDrag", function() AddFromCursor() end)
     hb:SetScript("OnClick", function(_, button)
+        if GetCursorInfo() == "item" then AddFromCursor() return end
+        if JustDropped() then return end
         if button == "RightButton" then
             Samlar_Remove(row.itemID)
         else
@@ -633,12 +661,13 @@ local function Refresh()
     end
     for i = n + 1, #rows do rows[i]:Hide() end
 
+    drop:SetShown(n == 0) -- the dedicated drop box is only needed while the list is empty
     drop:ClearAllPoints()
     if compact then
         drop:SetSize(20, ROW_H)
         drop:SetPoint("LEFT", frame, "LEFT", x, 0)
         drop.text:SetText("+")
-        x = x + 20
+        if n == 0 then x = x + 20 end
         foot1:Hide(); foot2:Hide()
         frame:SetSize(x + 6 + 15 + PAD, COMPACT_H)
     else
@@ -656,7 +685,7 @@ local function Refresh()
             foot1:SetText("Total AH: " .. Money(totAH) .. "  |cff888888(" .. Money(ahPerHr) .. "/hr)|r")
             foot2:SetText("Total vendor: " .. Money(totVendor) .. "  |cff888888(" .. Money(vPerHr) .. "/hr)|r")
         end
-        frame:SetHeight(HEADER_H + COLH + n * ROW_H + ROW_H + 4 + (adv and FOOT_H or 0) + PAD + 6)
+        frame:SetHeight(HEADER_H + COLH + n * ROW_H + (n == 0 and ROW_H + 4 or 0) + (adv and FOOT_H or 0) + PAD + 6)
     end
 
     playBtn:SetNormalTexture(running and "Interface\\TimeManager\\PauseButton"
@@ -1490,6 +1519,7 @@ ev:SetScript("OnEvent", function(_, event, arg1, ...)
         Refresh()
     elseif event == "CURSOR_CHANGED" then
         local kind = GetCursorInfo()
+        dropHL:SetShown(kind == "item")
         drop.text:SetTextColor(kind == "item" and 1 or 0.5, kind == "item" and 0.82 or 0.5, kind == "item" and 0 or 0.5)
     elseif event == "CHAT_MSG_LOOT" then
         -- args after text: ... guid is the 12th event argument overall
