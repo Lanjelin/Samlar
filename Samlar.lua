@@ -871,6 +871,7 @@ end
 
 local function Refresh()
     if not db or not ch then return end
+    if not frame:IsShown() then return end -- nothing to draw; OnShow refreshes
     local view = S.view
     local compact = view == "compact"
     local adv = view == "advanced"
@@ -1076,11 +1077,17 @@ function Samlar_ResetSession()
     Refresh()
 end
 
+-- Bank, mail, vendor, trade and AH windows move items around without farming them
+-- (withdrawals, mail, buy-back, purchases). Gains while one is open don't count.
+local openWindows = {}
+local function Shuffling() return next(openWindows) ~= nil end
+
 local function Scan()
+    local counting = not Shuffling()
     for _, id in ipairs(ch.items) do
         local have = CountOf(id)
         local prev = last[id]
-        if prev and have > prev then
+        if counting and prev and have > prev then
             ch.gained[id] = (ch.gained[id] or 0) + (have - prev)
             if S.timerEnabled and S.autoStart and not running then running = true end
         end
@@ -1088,12 +1095,7 @@ local function Scan()
     end
 end
 
-frame:SetScript("OnUpdate", function(_, dt)
-    if not running then return end
-    ch.elapsed = ch.elapsed + dt
-    tickAcc = tickAcc + dt
-    if tickAcc >= 1 then tickAcc = 0; Refresh() end
-end)
+frame:SetScript("OnShow", function() Refresh() end)
 
 function Samlar_Add(id)
     if IndexOf(id) then Print("Already tracking that item."); return end
@@ -1680,7 +1682,9 @@ function BuildSettings()
     rb:SetScript("OnClick", Samlar_ResetSession)
     local cb = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
     cb:SetSize(122, 22); cb:SetText("Clear all items"); cb:SetPoint("LEFT", rb, "RIGHT", 6, 0)
-    cb:SetScript("OnClick", Samlar_ClearItems)
+    cb:SetScript("OnClick", function()
+        if #ch.items > 0 then StaticPopup_Show("SAMLAR_CLEAR", #ch.items) end
+    end)
     y = y - 30
 
     local pb = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
@@ -1715,6 +1719,7 @@ local HELP = {
     "/samlar minvalue <50s|1g|1g 50s|0>  - minimum item value for auto-track",
     "/samlar scale <60-180>   /samlar minimap  - window size, toggle minimap button",
     "/samlar bank | show | hide | clear",
+    "/samlar forget <character>  - remove an old character from alt counts (no name: list them)",
 }
 
 SLASH_SAMLAR1 = "/samlar"
@@ -1722,6 +1727,7 @@ SLASH_SAMLAR2 = "/sam"
 SlashCmdList.SAMLAR = function(msg)
     local cmd, rest = msg:match("^%s*(%S*)%s*(.-)%s*$")
     cmd = cmd:lower()
+    if cmd == "view" or cmd == "style" or cmd == "sort" then rest = rest:lower() end
 
     if cmd == "add" then
         local id = ResolveItem(rest)
@@ -1783,6 +1789,32 @@ SlashCmdList.SAMLAR = function(msg)
         db.shown = not frame:IsShown(); frame:SetShown(db.shown)
     elseif cmd == "clear" then
         Samlar_ClearItems()
+    elseif cmd == "forget" then
+        -- remove a deleted or renamed character from the alt counts
+        local want = rest:lower()
+        local keys, matches = {}, {}
+        for key, c in pairs(db.chars) do
+            keys[#keys + 1] = key
+            if want ~= "" and (key:lower() == want or (c.name or ""):lower() == want) then
+                matches[#matches + 1] = key
+            end
+        end
+        table.sort(keys)
+        if want == "" then
+            Print("Usage: /samlar forget <name> or <name-realm>. Saved characters:")
+            for _, key in ipairs(keys) do Print("  " .. key .. (db.chars[key] == ch and " (this)" or "")) end
+        elseif #matches == 0 then
+            Print("No saved character called '" .. rest .. "'. /samlar forget lists them.")
+        elseif #matches > 1 then
+            table.sort(matches)
+            Print("More than one match, add the realm: " .. table.concat(matches, ", "))
+        elseif db.chars[matches[1]] == ch then
+            Print("That's the character you're logged in on; it can't be forgotten.")
+        else
+            db.chars[matches[1]] = nil
+            Print("Forgot " .. matches[1] .. ". It comes back if you log in on it again.")
+            Refresh()
+        end
     else
         for _, line in ipairs(HELP) do Print(line) end
     end
@@ -1793,7 +1825,44 @@ end
 ---------------------------------------------------------------------------
 local ev = CreateFrame("Frame")
 ev:RegisterEvent("ADDON_LOADED")
+
+-- The session clock lives on this always-shown frame, so it keeps running while the window is hidden.
+ev:SetScript("OnUpdate", function(_, dt)
+    if not running or not ch then return end
+    ch.elapsed = ch.elapsed + dt
+    tickAcc = tickAcc + dt
+    if tickAcc >= 1 then tickAcc = 0; Refresh() end
+end)
+
+-- [event] = { window, open? }: see Shuffling()
+local SHUFFLE_EVENTS = {
+    BANKFRAME_OPENED = { "bank", true },        BANKFRAME_CLOSED = { "bank", false },
+    MAIL_SHOW = { "mail", true },               MAIL_CLOSED = { "mail", false },
+    MERCHANT_SHOW = { "merchant", true },       MERCHANT_CLOSED = { "merchant", false },
+    TRADE_SHOW = { "trade", true },             TRADE_CLOSED = { "trade", false },
+    AUCTION_HOUSE_SHOW = { "ah", true },        AUCTION_HOUSE_CLOSED = { "ah", false },
+}
+
 ev:SetScript("OnEvent", function(_, event, arg1, ...)
+    local sh = SHUFFLE_EVENTS[event]
+    if sh then
+        -- settle counts first, so whatever arrived before the window opened still counts
+        local w = sh[1]
+        if sh[2] then
+            if ch then Scan() end
+            openWindows[w] = (openWindows[w] or 0) + 1
+        elseif openWindows[w] then
+            -- closing: keep ignoring gains a moment longer, since the last bag update can arrive late
+            local token = openWindows[w]
+            local function release()
+                if openWindows[w] ~= token then return end -- reopened meanwhile
+                if ch then Scan() end                      -- absorb the shuffle into the baseline
+                openWindows[w] = nil
+            end
+            if C_Timer and C_Timer.After then C_Timer.After(1, release) else release() end
+        end
+        if event ~= "BANKFRAME_OPENED" and event ~= "BANKFRAME_CLOSED" then return end
+    end
     if event == "ADDON_LOADED" then
         if arg1 ~= ADDON then return end
         SamlarDB = SamlarDB or {}
@@ -1831,6 +1900,7 @@ ev:SetScript("OnEvent", function(_, event, arg1, ...)
         ev:RegisterEvent("CURSOR_CHANGED")
         ev:RegisterEvent("CHAT_MSG_LOOT")
         -- events that may not exist on every client: register quietly
+        for e in pairs(SHUFFLE_EVENTS) do pcall(ev.RegisterEvent, ev, e) end
         for _, e in ipairs({ "PLAYERREAGENTBANKSLOTS_CHANGED", "BANKFRAME_OPENED", "BANKFRAME_CLOSED",
                              "PLAYER_INTERACTION_MANAGER_FRAME_SHOW", "PLAYER_INTERACTION_MANAGER_FRAME_HIDE" }) do
             pcall(ev.RegisterEvent, ev, e)
@@ -1858,7 +1928,8 @@ ev:SetScript("OnEvent", function(_, event, arg1, ...)
         local guid = select(11, ...)
         pcall(OnLoot, arg1, guid)
     elseif event == "GET_ITEM_INFO_RECEIVED" then
-        Refresh()
+        -- fires for every item any addon asks about (AH scans!), so only redraw for ours
+        if arg1 and IndexOf(arg1) then Refresh() end
     else -- bag/bank updates
         ScanInventory()
         Scan()

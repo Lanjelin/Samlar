@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.3.1 - 2026-12-22
+
+- The session timer keeps running while the window is hidden.
+- Items from the bank, mail, vendor (incl. buy-back), trade or auction house no longer count as farmed.
+- "Clear all items" in settings asks for confirmation, like the header button.
+- Less work in the background: no redraws while the window is hidden, and item-info events from other addons (e.g. AH scans) no longer trigger redraws.
+- `/samlar view|style|sort` accept any letter case.
+- New `/samlar forget <character>` removes a deleted or renamed character from the alt counts. Without a name it lists the saved characters.
+
 ## 1.3.0 - 2026-12-13
 
 - Tracked items, goals and the session (timer and farmed counts) are now per character. Presets, settings and window position stay shared. Your existing list moves to the first character that logs in after the update.
